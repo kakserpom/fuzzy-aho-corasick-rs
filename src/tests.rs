@@ -2252,3 +2252,183 @@ fn ranking_uses_grapheme_length_not_byte_length() {
         coverage.iter().map(|m| m.similarity).collect::<Vec<_>>()
     );
 }
+
+/// The finished automaton keeps `transitions` entries only for multi-byte graphemes: an ASCII
+/// trie carries no map at all, while a multi-byte edge is still found by both exact and fuzzy
+/// search.
+#[test]
+fn finished_trie_keeps_only_multibyte_transitions() {
+    let ascii = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(1))
+        .build(["ivanov", "petrov", "sidorov"]);
+    assert!(ascii.nodes.iter().all(|n| n.transitions.is_empty()));
+
+    let mixed = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(1))
+        .build(["naïve", "日本語", "plain"]);
+    let kept: usize = mixed.nodes.iter().map(|n| n.transitions.len()).sum();
+    assert!(kept > 0);
+    assert!(
+        mixed
+            .nodes
+            .iter()
+            .flat_map(|n| n.transitions.keys())
+            .all(|g| g.len() > 1)
+    );
+    let opts = SearchOptions::new().threshold(0.6);
+    for (text, pattern) in [
+        ("a naïve b", "naïve"),
+        ("x 日本語 y", "日本語"),
+        ("naive", "naïve"),
+    ] {
+        let found = mixed.search(text, &opts).unwrap();
+        assert!(
+            found.iter().any(|m| m.pattern.as_str() == pattern),
+            "{pattern} not found in {text:?}: {found:?}"
+        );
+    }
+}
+
+/// A profile must behave exactly like an automaton built with that profile's per-pattern limits:
+/// one trie serving several limit settings is only sound if no search can tell the difference.
+/// Random pattern sets, haystacks and per-pattern limits (total `edits`, per-type caps, and patterns
+/// left exact), compared match for match against a separately built automaton — through the plain
+/// search and through the pre-filter, at several thresholds.
+#[test]
+fn profile_matches_dedicated_automaton() {
+    use crate::{FuzzyMatch, FuzzyMatches, NumEdits, ProfileId, SearchError};
+
+    const ALPHA: &[u8] = b"abcdeoiu";
+
+    // Limits as a function of the pattern, so the same rule can feed both a profile and the
+    // dedicated automaton's `Pattern::fuzzy`. `salt` varies the rule between profiles.
+    fn rule(salt: usize, p: &Pattern) -> Option<FuzzyLimits> {
+        let h = p
+            .pattern
+            .bytes()
+            .fold(salt, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+        match (h + p.grapheme_len) % 5 {
+            0 => None,
+            1 => Some(FuzzyLimits::new().edits(1)),
+            2 => Some(FuzzyLimits::new().edits(2)),
+            3 => Some(FuzzyLimits::new().insertions(1).substitutions(1)),
+            _ => Some(FuzzyLimits::new().deletions(1).swaps(1).insertions(2)),
+        }
+    }
+    fn key(m: &FuzzyMatch) -> (usize, usize, usize, u32, [NumEdits; 5]) {
+        (
+            m.start,
+            m.end,
+            m.pattern_index,
+            m.similarity.to_bits(),
+            [m.insertions, m.deletions, m.substitutions, m.swaps, m.edits],
+        )
+    }
+    fn keys(matches: &FuzzyMatches) -> Vec<(usize, usize, usize, u32, [NumEdits; 5])> {
+        let mut v: Vec<_> = matches.iter().map(key).collect();
+        v.sort_unstable();
+        v
+    }
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    let mut compared = 0usize;
+    for round in 0..60 {
+        let count = 1 + next(12);
+        let patterns: Vec<String> = (0..count)
+            .map(|_| {
+                (0..=next(7))
+                    .map(|_| ALPHA[next(ALPHA.len())] as char)
+                    .collect()
+            })
+            .collect();
+        // Default profile: builder-wide limits on some rounds, so the default keeps its own
+        // semantics alongside the extra profiles.
+        let mut builder = FuzzyAhoCorasickBuilder::new().case_insensitive(round % 2 == 0);
+        if round % 3 == 0 {
+            builder = builder.fuzzy(FuzzyLimits::new().edits(1));
+        }
+        let salts = [1usize, 2, 3];
+        let ids: Vec<ProfileId> = salts
+            .iter()
+            .map(|&salt| builder.profile(move |p| rule(salt, p)))
+            .collect();
+        let shared = builder.build(patterns.iter().map(String::as_str));
+        assert_eq!(shared.profile_count(), 1 + salts.len());
+        let shared_pf = shared.with_prefilter();
+
+        for (&salt, &id) in salts.iter().zip(&ids) {
+            let dedicated = FuzzyAhoCorasickBuilder::new()
+                .case_insensitive(round % 2 == 0)
+                .build(patterns.iter().map(|p| {
+                    let pattern = Pattern::from(p.as_str());
+                    match rule(salt, &pattern) {
+                        Some(limits) => pattern.fuzzy(limits),
+                        None => pattern,
+                    }
+                }));
+            let dedicated_pf = dedicated.with_prefilter();
+            for _ in 0..8 {
+                let text: String = (0..next(24))
+                    .map(|_| match next(10) {
+                        0 => ' ',
+                        _ => ALPHA[next(ALPHA.len())] as char,
+                    })
+                    .collect();
+                for threshold in [0.0, 0.5, 0.8] {
+                    let want = dedicated
+                        .search(&text, &SearchOptions::new().threshold(threshold))
+                        .unwrap();
+                    let opts = SearchOptions::new().threshold(threshold).profile(id);
+                    let got = shared.search(&text, &opts).unwrap();
+                    assert_eq!(
+                        keys(&got),
+                        keys(&want),
+                        "profile {salt} diverged: patterns {patterns:?}, text {text:?}, threshold {threshold}"
+                    );
+                    let got_pf = shared_pf.search(&text, &opts).unwrap();
+                    let want_pf = dedicated_pf
+                        .search(&text, &SearchOptions::new().threshold(threshold))
+                        .unwrap();
+                    assert_eq!(
+                        keys(&got_pf),
+                        keys(&want_pf),
+                        "prefiltered profile {salt} diverged"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+
+        // The default profile is untouched by the extra ones.
+        let mut plain = FuzzyAhoCorasickBuilder::new().case_insensitive(round % 2 == 0);
+        if round % 3 == 0 {
+            plain = plain.fuzzy(FuzzyLimits::new().edits(1));
+        }
+        let plain = plain.build(patterns.iter().map(String::as_str));
+        for text in ["abc", "oiu aeb", "dddd"] {
+            let opts = SearchOptions::new().threshold(0.5);
+            assert_eq!(
+                keys(&shared.search(text, &opts).unwrap()),
+                keys(&plain.search(text, &opts).unwrap())
+            );
+        }
+
+        // An id the automaton doesn't have is an error, not a panic or a silent default.
+        let bogus = SearchOptions::new().profile(ProfileId(99));
+        assert!(matches!(
+            shared.search("abc", &bogus),
+            Err(SearchError::UnknownProfile { profiles: 4, .. })
+        ));
+        assert!(matches!(
+            shared_pf.search("abc", &bogus),
+            Err(SearchError::UnknownProfile { .. })
+        ));
+    }
+    assert!(compared > 1000);
+}

@@ -28,7 +28,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = "0.5"
+fuzzy-aho-corasick = "0.6"
 ```
 
 Then in code:
@@ -37,8 +37,9 @@ Then in code:
 use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits};
 ```
 
-> **Upgrading from 0.4.x?** 0.5.0 unifies the `search_*` methods into `search(hay, &SearchOptions)`
-> and makes searching fallible. See [`MIGRATING.md`](MIGRATING.md) for a mechanical before/after.
+> **Upgrading?** 0.6.0 adds edit-limit profiles (several limit settings over one automaton) with two
+> small breaking changes; 0.5.0 unified the `search_*` methods into `search(hay, &SearchOptions)` and
+> made searching fallible. See [`MIGRATING.md`](MIGRATING.md) for mechanical before/afters.
 
 ## Quick Start
 

@@ -1,8 +1,9 @@
 //! Core fuzzy search: the monomorphized BFS over grapheme storage and its helpers.
 use crate::grapheme::{AsciiGraphemes, GraphemeStorage};
-use crate::structs::{FxHashMap, Node, NodeLimits, Similarity, State};
+use crate::structs::{FxHashMap, LimitProfile, Node, NodeLimits, Similarity, State};
 use crate::{
-    FuzzyAhoCorasick, FuzzyLimits, FuzzyMatch, FuzzyMatches, NumEdits, Pattern, SearchError,
+    FuzzyAhoCorasick, FuzzyLimits, FuzzyMatch, FuzzyMatches, NumEdits, Pattern, ProfileId,
+    SearchError,
 };
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
@@ -27,6 +28,8 @@ type MatchEnd = u32;
 /// Passing it as an argument keeps it an ordinary local in the caller.
 struct ReportCtx<'a, 't, 'g, G> {
     engine: &'a FuzzyAhoCorasick,
+    /// The edit-limit profile the search runs under.
+    profile: &'a LimitProfile,
     haystack: &'a str,
     /// Separate lifetime from `'a` on purpose: `text_chars` does not outlive the search, and
     /// forcing it to `'a` would tie it to the returned matches' lifetime and fail to borrow-check.
@@ -116,8 +119,8 @@ impl<'a, G: GraphemeStorage> ReportCtx<'a, '_, '_, G> {
                 if edits > MAX_EDITS_FAST {
                     continue;
                 }
-            } else if !self.engine.within_limits(
-                self.engine.patterns[pattern_index].limits.as_ref(),
+            } else if !self.profile.within_limits(
+                self.profile.pattern_limits[pattern_index].as_ref(),
                 edits,
                 insertions,
                 deletions,
@@ -457,8 +460,8 @@ impl DedupTable {
     }
 }
 
-/// Fuzzy Aho—Corasick engine
-impl FuzzyAhoCorasick {
+/// Edit-limit gates of one profile (see [`LimitProfile`]).
+impl LimitProfile {
     /// The edit budget a walk sitting at `node` is gated on: the union over every pattern that
     /// could still be completed from there, not the limits of the single pattern ending at it.
     ///
@@ -552,6 +555,27 @@ impl FuzzyAhoCorasick {
             edits == 0 && insertions == 0 && deletions == 0 && substitutions == 0 && swaps == 0
         }
     }
+}
+
+/// Fuzzy Aho—Corasick engine
+impl FuzzyAhoCorasick {
+    /// The limit data of `profile`, or [`SearchError::UnknownProfile`] when this automaton has no
+    /// such profile (an id issued by another automaton's builder).
+    pub(crate) fn limit_profile(&self, profile: ProfileId) -> Result<&LimitProfile, SearchError> {
+        self.profiles
+            .get(profile.index())
+            .ok_or(SearchError::UnknownProfile {
+                profile,
+                profiles: self.profiles.len(),
+            })
+    }
+
+    /// The number of edit-limit profiles: [`ProfileId::DEFAULT`] plus one per
+    /// [`FuzzyAhoCorasickBuilder::profile`](crate::FuzzyAhoCorasickBuilder::profile) call.
+    #[must_use]
+    pub fn profile_count(&self) -> usize {
+        self.profiles.len()
+    }
 
     /// Returns the list of patterns the automaton was built with.
     #[must_use]
@@ -573,13 +597,15 @@ impl FuzzyAhoCorasick {
         &'a self,
         haystack: &'a str,
         similarity_threshold: f32,
+        profile: ProfileId,
     ) -> Result<FuzzyMatches<'a>, SearchError> {
+        let profile = self.limit_profile(profile)?;
         // With no edit budget at all, the general BFS below degenerates into a trie walk restarted
         // at every start position — O(n x states-per-window) for a job one left-to-right pass does
         // in O(n). Hand those configurations to the single-pass Aho-Corasick scan instead. Skipped
         // when the root itself has output (an empty pattern), whose "match everywhere" semantics
         // the scan does not model.
-        if self.max_edits_fast == 0 && self.nodes[0].output.is_empty() {
+        if profile.max_edits_fast == 0 && self.nodes[0].output.is_empty() {
             return Ok(if haystack.is_ascii() {
                 let g = AsciiGraphemes::new(haystack, self.case_insensitive, self.edge_skip);
                 if u32::try_from(g.gs_len()).is_err() {
@@ -611,93 +637,107 @@ impl FuzzyAhoCorasick {
             }
             let text_chars: Vec<char> = (0..g.gs_len()).map(|i| g.gs_first_char(i)).collect();
             if self.mappings.is_empty() {
-                match self.max_edits_fast {
+                match profile.max_edits_fast {
                     1 => self.search_unsorted_impl::<false, true, 1, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     2 => self.search_unsorted_impl::<false, false, 2, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     3 => self.search_unsorted_impl::<false, false, 3, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     4 => self.search_unsorted_impl::<false, false, 4, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     5 => self.search_unsorted_impl::<false, false, 5, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     6 => self.search_unsorted_impl::<false, false, 6, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     _ => self.search_unsorted_impl::<false, false, 255, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                 }
             } else {
-                match self.max_edits_fast {
+                match profile.max_edits_fast {
                     1 => self.search_unsorted_impl::<true, true, 1, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     2 => self.search_unsorted_impl::<true, false, 2, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     3 => self.search_unsorted_impl::<true, false, 3, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     4 => self.search_unsorted_impl::<true, false, 4, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     5 => self.search_unsorted_impl::<true, false, 5, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     6 => self.search_unsorted_impl::<true, false, 6, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     _ => self.search_unsorted_impl::<true, false, 255, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                 }
             }
@@ -710,93 +750,107 @@ impl FuzzyAhoCorasick {
             }
             let text_chars: Vec<char> = (0..g.gs_len()).map(|i| g.gs_first_char(i)).collect();
             if self.mappings.is_empty() {
-                match self.max_edits_fast {
+                match profile.max_edits_fast {
                     1 => self.search_unsorted_impl::<false, true, 1, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     2 => self.search_unsorted_impl::<false, false, 2, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     3 => self.search_unsorted_impl::<false, false, 3, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     4 => self.search_unsorted_impl::<false, false, 4, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     5 => self.search_unsorted_impl::<false, false, 5, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     6 => self.search_unsorted_impl::<false, false, 6, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     _ => self.search_unsorted_impl::<false, false, 255, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                 }
             } else {
-                match self.max_edits_fast {
+                match profile.max_edits_fast {
                     1 => self.search_unsorted_impl::<true, true, 1, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     2 => self.search_unsorted_impl::<true, false, 2, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     3 => self.search_unsorted_impl::<true, false, 3, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     4 => self.search_unsorted_impl::<true, false, 4, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     5 => self.search_unsorted_impl::<true, false, 5, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     6 => self.search_unsorted_impl::<true, false, 6, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                     _ => self.search_unsorted_impl::<true, false, 255, _>(
                         haystack,
                         similarity_threshold,
                         &g,
                         &text_chars,
+                        profile,
                     ),
                 }
             }
@@ -1004,6 +1058,7 @@ impl FuzzyAhoCorasick {
         similarity_threshold: f32,
         graphemes: &G,
         text_chars: &[char],
+        profile: &'a LimitProfile,
     ) -> FuzzyMatches<'a> {
         if text_chars.is_empty() {
             return FuzzyMatches {
@@ -1082,7 +1137,7 @@ impl FuzzyAhoCorasick {
         // eliminate the `!= 255` checks and dead-code the `else` (within_limits) branches.
         // `255` disables the fast path; otherwise the hot loop checks `edits <= MAX_EDITS_FAST`
         // (or `<` for ahead-checks) instead of calling `within_limits_*`.
-        let has_pattern_limits = self.has_pattern_limits;
+        let has_pattern_limits = profile.has_pattern_limits;
         // The rest of the engine's immutable configuration, hoisted into locals. `self` is only
         // ever shared-borrowed here, but the BFS writes to `queue`/`visited` and the optimiser has
         // to assume those writes might alias the engine, so each access would otherwise be a
@@ -1132,6 +1187,7 @@ impl FuzzyAhoCorasick {
         // `ReportCtx` rather than inline; see its doc comment for why `best` stays a local here.
         let rctx = ReportCtx {
             engine: self,
+            profile,
             haystack,
             text_chars,
             graphemes,
@@ -1350,7 +1406,7 @@ impl FuzzyAhoCorasick {
                 // of re-deriving them (a pattern lookup) up to four times per state. Skip the lookup
                 // entirely in the common case where no pattern has its own limits.
                 let node_limits = if has_pattern_limits {
-                    self.get_node_limits(node)
+                    profile.get_node_limits(node)
                 } else {
                     None
                 };
@@ -1437,7 +1493,7 @@ impl FuzzyAhoCorasick {
                     // substitution is still within limits. When it is not, the exact lookup above
                     // already covered the only reachable transition.
                     let subst_ok = if MAX_EDITS_FAST == 255 {
-                        self.within_limits_subst(
+                        profile.within_limits_subst(
                             node_limits,
                             edits,
                             (packed_counts >> 16) as NumEdits,
@@ -1654,8 +1710,8 @@ impl FuzzyAhoCorasick {
                                     trie[x as usize].find_transition_char_no_mappings(current_ch)
                                 })
                         } && (MAX_EDITS_FAST != 255
-                            || self.within_limits_swap_ahead(
-                                self.get_node_limits(node2),
+                            || profile.within_limits_swap_ahead(
+                                profile.get_node_limits(node2),
                                 edits,
                                 (packed_counts >> 24) as NumEdits,
                             ))
@@ -1703,7 +1759,7 @@ impl FuzzyAhoCorasick {
                     if aligned
                         && pen.insertion <= remaining
                         && if MAX_EDITS_FAST == 255 {
-                            self.within_limits_insertion_ahead(
+                            profile.within_limits_insertion_ahead(
                                 node_limits,
                                 edits,
                                 (packed_counts & 0xFF) as NumEdits,
@@ -1759,7 +1815,7 @@ impl FuzzyAhoCorasick {
                 //
                 if pen.deletion <= remaining
                     && if MAX_EDITS_FAST == 255 {
-                        self.within_limits_deletion_ahead(
+                        profile.within_limits_deletion_ahead(
                             node_limits,
                             edits,
                             ((packed_counts >> 8) & 0xFF) as NumEdits,

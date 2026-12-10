@@ -1,3 +1,41 @@
+# Migrating from 0.5.x to 0.6.0
+
+Version 0.6.0 adds edit-limit profiles (`FuzzyAhoCorasickBuilder::profile`, `SearchOptions::profile`)
+and is breaking in two small, mechanical ways. Search results do not change: an automaton searched
+without a profile behaves exactly as in 0.5.x.
+
+1. **`SearchOptions` gained a `profile` field.** Code that builds it with a struct literal must add
+   the field, or switch to the setters:
+
+   ```rust
+   // 0.5.x
+   let opts = SearchOptions { threshold: 0.8, order: Order::Default, overlap: Overlap::Keep };
+   // 0.6.0
+   let opts = SearchOptions::new().threshold(0.8).sorted();
+   ```
+2. **`SearchError` gained a variant, `UnknownProfile`.** An exhaustive `match` on `SearchError` needs
+   an arm for it. It is only returned for a search under a `ProfileId` the automaton does not have —
+   one issued by another automaton's builder.
+
+### Replacing one automaton per limit setting with profiles
+
+```rust
+// 0.5.x: the same patterns, built once per limit setting
+let strict = FuzzyAhoCorasickBuilder::new().build(patterns.iter().map(|p| Pattern::from(*p).fuzzy(strict_limits(p))));
+let loose = FuzzyAhoCorasickBuilder::new().build(patterns.iter().map(|p| Pattern::from(*p).fuzzy(loose_limits(p))));
+
+// 0.6.0: one trie, one profile per setting
+let mut builder = FuzzyAhoCorasickBuilder::new();
+let strict = builder.profile(|p| Some(strict_limits(&p.pattern)));
+let loose = builder.profile(|p| Some(loose_limits(&p.pattern)));
+let engine = builder.build(patterns.iter().copied());
+engine.search(text, &SearchOptions::new().threshold(0.8).profile(loose))?;
+```
+
+A profile's rule alone decides its limits: the builder's `fuzzy` limits and `Pattern::fuzzy` belong
+to `ProfileId::DEFAULT` and do not leak into other profiles. A rule returning `None` leaves that
+pattern exact under the profile.
+
 # Migrating from 0.4.x to 0.5.0
 
 Version 0.5.0 is a breaking release. Two themes drive the changes:

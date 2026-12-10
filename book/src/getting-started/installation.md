@@ -4,7 +4,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = "0.4"
+fuzzy-aho-corasick = "0.6"
 ```
 
 Or with `cargo add`:
