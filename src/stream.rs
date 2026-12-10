@@ -238,13 +238,16 @@ impl FuzzyAhoCorasick {
                 |e| e as usize,
             )
         };
-        let max_edits = self
-            .patterns
+        // Streaming searches run under the default profile (`SearchOptions::new()` in
+        // `window_matches` / `window_replace_matches`), so its limits size the overlap.
+        let profile = &self.profiles[0];
+        let max_edits = profile
+            .pattern_limits
             .iter()
-            .map(|p| {
-                p.limits
+            .map(|limits| {
+                limits
                     .as_ref()
-                    .or(self.limits.as_ref())
+                    .or(profile.limits.as_ref())
                     .map_or(0, edits_of)
             })
             .max()

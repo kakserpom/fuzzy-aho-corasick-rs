@@ -32,7 +32,7 @@ impl FuzzyAhoCorasick {
         haystack: &'a str,
         opts: &SearchOptions,
     ) -> Result<FuzzyMatches<'a>, SearchError> {
-        let mut matches = self.search_raw(haystack, opts.threshold)?;
+        let mut matches = self.search_raw(haystack, opts.threshold, opts.profile)?;
         matches.apply(opts.order, opts.overlap);
         Ok(matches)
     }
@@ -58,7 +58,7 @@ impl FuzzyAhoCorasick {
         } else {
             opts.overlap
         };
-        let mut matches = self.search_raw(haystack, opts.threshold)?;
+        let mut matches = self.search_raw(haystack, opts.threshold, opts.profile)?;
         matches.apply(order, overlap);
         Ok(matches)
     }

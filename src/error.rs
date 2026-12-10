@@ -14,6 +14,14 @@ pub enum SearchError {
         /// The haystack's grapheme-cluster count (which exceeded `u32::MAX`).
         graphemes: usize,
     },
+    /// The search asked for an edit-limit profile this automaton does not have — a
+    /// [`ProfileId`](crate::ProfileId) issued by a different automaton's builder.
+    UnknownProfile {
+        /// The requested profile.
+        profile: crate::ProfileId,
+        /// How many profiles the automaton has (valid ids are `0..profiles`).
+        profiles: usize,
+    },
 }
 
 impl core::fmt::Display for SearchError {
@@ -23,6 +31,11 @@ impl core::fmt::Display for SearchError {
                 f,
                 "haystack has {graphemes} grapheme clusters, exceeding the u32 position space this \
                  engine indexes with; use the streaming API for inputs larger than ~4 GiB"
+            ),
+            SearchError::UnknownProfile { profile, profiles } => write!(
+                f,
+                "edit-limit profile {} does not exist; this automaton has {profiles}",
+                profile.index()
             ),
         }
     }

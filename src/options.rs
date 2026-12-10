@@ -1,5 +1,7 @@
 //! Options controlling a [`search`](crate::FuzzyAhoCorasick::search) / related call: the similarity
-//! threshold, how matches are ranked, and how overlaps are resolved.
+//! threshold, how matches are ranked, how overlaps are resolved, and the edit-limit profile.
+
+use crate::ProfileId;
 
 /// Default similarity threshold used when [`SearchOptions`] doesn't set one. `0.0` keeps every match
 /// the configured edit limits allow — the limits are the real quality gate, so an unset threshold
@@ -53,6 +55,8 @@ pub struct SearchOptions {
     pub order: Order,
     /// How overlaps are resolved.
     pub overlap: Overlap,
+    /// The edit-limit profile to search under. Defaults to [`ProfileId::DEFAULT`].
+    pub profile: ProfileId,
 }
 
 impl Default for SearchOptions {
@@ -61,6 +65,7 @@ impl Default for SearchOptions {
             threshold: DEFAULT_THRESHOLD,
             order: Order::Unsorted,
             overlap: Overlap::Keep,
+            profile: ProfileId::DEFAULT,
         }
     }
 }
@@ -79,7 +84,17 @@ impl SearchOptions {
             threshold: DEFAULT_THRESHOLD,
             order: Order::Unsorted,
             overlap: Overlap::Keep,
+            profile: ProfileId::DEFAULT,
         }
+    }
+
+    /// Search under the edit-limit `profile` (one returned by
+    /// [`FuzzyAhoCorasickBuilder::profile`](crate::FuzzyAhoCorasickBuilder::profile)) instead of
+    /// [`ProfileId::DEFAULT`].
+    #[must_use]
+    pub const fn profile(mut self, profile: ProfileId) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Set the similarity threshold (`0.0..=1.0`).

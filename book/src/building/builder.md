@@ -63,8 +63,38 @@ produced.
 their own limits (see [Patterns & Weights](patterns.md)); a pattern's own limits take precedence over
 the global default for that pattern.
 
+## Several limit settings over one automaton: profiles
+
+The trie does not depend on edit limits, so when the same patterns must be searched under different
+limits — strict and loose, say — build one automaton and give it a **profile** per setting instead of
+building one automaton per setting. `profile(..)` takes a rule giving each pattern's limits and
+returns a [`ProfileId`]; select it per search with `SearchOptions::profile`:
+
+```rust
+use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits, SearchOptions};
+
+let mut builder = FuzzyAhoCorasickBuilder::new().case_insensitive(true);
+let strict = builder.profile(|_| Some(FuzzyLimits::new().substitutions(1)));
+let loose = builder.profile(|p| {
+    Some(FuzzyLimits::new().edits(if p.grapheme_len >= 6 { 2 } else { 1 }))
+});
+let engine = builder.build(["ivanov", "petrov"]);
+
+let hay = "ivonav";
+assert!(engine.search(hay, &SearchOptions::new().profile(strict)).unwrap().is_empty());
+let found = engine.search(hay, &SearchOptions::new().profile(loose)).unwrap();
+assert_eq!(found.iter().next().unwrap().pattern.as_str(), "ivanov");
+```
+
+A search under a profile returns exactly what an automaton built with those per-pattern limits would.
+Each profile is self-contained: the builder's `fuzzy(..)` and `Pattern::fuzzy` make up
+`ProfileId::DEFAULT` (what a search uses when no profile is set), and a profile's rule alone decides
+its limits — `None` leaves a pattern exact. A search with a `ProfileId` from another automaton returns
+`SearchError::UnknownProfile`.
+
 [`FuzzyAhoCorasickBuilder`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/struct.FuzzyAhoCorasickBuilder.html
 [`FuzzyAhoCorasick`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/struct.FuzzyAhoCorasick.html
 [`FuzzyLimits`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/struct.FuzzyLimits.html
 [`FuzzyReplacer`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/struct.FuzzyReplacer.html
 [`Pattern`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.Pattern.html
+[`ProfileId`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.ProfileId.html

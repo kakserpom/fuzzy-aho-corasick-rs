@@ -6,6 +6,46 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Added
+
+- **Edit-limit profiles: one automaton for several limit settings.** The trie does not depend on edit
+  limits, so a caller that needs the same patterns searched under different limits (strict vs loose,
+  say) used to build one automaton per setting and pay for the same trie each time.
+  `FuzzyAhoCorasickBuilder::profile(|pattern| limits)` now adds a profile — a rule giving each
+  pattern's limits — and returns a `ProfileId`; `SearchOptions::profile(id)` selects it per search.
+  A profile costs its per-pattern limits and a few bytes of per-node edit budget, against the full
+  trie per extra automaton before. Searching under a profile returns exactly what an automaton built
+  with those per-pattern limits returns: a differential test compares them match for match (span,
+  pattern, similarity bits, edit counts) over random pattern sets, haystacks and mixed limits, through
+  both the plain and the pre-filtered search. In a downstream name-screening index, replacing four
+  automata per name with one carrying three profiles cut automaton memory by 70%.
+
+  `ProfileId::DEFAULT` is the existing behavior — the builder's `fuzzy` limits plus each pattern's
+  own `Pattern::fuzzy` — and is what a search uses when no profile is set. The pre-filter
+  (`with_prefilter`) honors profiles. The streaming API, which takes a threshold rather than
+  `SearchOptions`, searches under the default profile.
+- `FuzzyAhoCorasick::profile_count`.
+
+### Changed
+
+- **Breaking:** `SearchOptions` has a new public field, `profile`, so building it with a struct
+  literal no longer compiles; use the setters. `SearchError` has a new variant, `UnknownProfile`,
+  returned when a search names a profile the automaton does not have. See `MIGRATING.md`.
+
+### Performance
+
+- **A finished automaton no longer keeps its build-time transition map for ASCII edges.** Every node
+  carried a `HashMap<String, u32>` of its outgoing edges — a hash table plus a heap-allocated `String`
+  key per edge — although the search only consults it for a multi-byte grapheme: single-byte edges are
+  answered from the flat edge list and the edge bitmap. The map now keeps only multi-byte edges, so
+  an ASCII-only node carries an empty one, which allocates nothing; spare `Vec` capacity left over
+  from the build is returned too. In the same downstream index this cut automaton memory by 39-40%.
+  Search speed is unchanged to slightly better (criterion, against 0.5.2: -10% to +1.7% across the
+  benchmark suite; per-pattern-limit search ~10% faster). Building an automaton is ~14% slower, for
+  the compaction pass and the per-profile limit data.
+
 ## [0.5.2] - 2026-10-04
 
 ### Fixed

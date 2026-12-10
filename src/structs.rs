@@ -331,7 +331,9 @@ pub(crate) struct Node {
     // ---- cold fields (second cache line) ----
     pub(crate) pattern_index: Option<PatternIndex>,
 
-    /// Outgoing edges keyed by the next character (used for O(1) exact/swap lookups).
+    /// Outgoing edges keyed by the next grapheme. Holds every edge while the trie is built; the
+    /// finished automaton keeps only the multi-byte ones, the only ones the search looks up here
+    /// (single-byte edges are resolved from `edges` / `edge_bits`).
     pub(crate) transitions: FxHashMap<String, u32>,
 
     /// Index of the parent state – only present in *debug* builds to make
@@ -703,6 +705,52 @@ impl Node {
     }
 }
 
+/// Identifies an edit-limit profile of an automaton: [`ProfileId::DEFAULT`], or one returned by
+/// [`FuzzyAhoCorasickBuilder::profile`](crate::FuzzyAhoCorasickBuilder::profile). Selected per search
+/// with [`SearchOptions::profile`](crate::SearchOptions::profile).
+///
+/// An id is only meaningful for the automaton whose builder issued it; a search with an id the
+/// automaton does not have fails with [`SearchError::UnknownProfile`](crate::SearchError).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ProfileId(pub(crate) u16);
+
+impl ProfileId {
+    /// The profile every automaton has: the builder's [`fuzzy`](crate::FuzzyAhoCorasickBuilder::fuzzy)
+    /// limits plus each pattern's own [`Pattern::limits`].
+    pub const DEFAULT: ProfileId = ProfileId(0);
+
+    /// The profile's position, `0` for [`ProfileId::DEFAULT`] and then in the order the builder's
+    /// [`profile`](crate::FuzzyAhoCorasickBuilder::profile) calls were made.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Everything a search derives from edit limits, precomputed per profile at build time. The trie
+/// itself does not depend on limits, so one automaton can serve several profiles: each carries
+/// only its per-pattern limits, its per-node budget union and its fast-path ceiling.
+#[derive(Clone, Debug)]
+pub(crate) struct LimitProfile {
+    /// Engine-wide limits: the fallback for a pattern with no limits of its own in this profile.
+    pub(crate) limits: Option<FuzzyLimits>,
+    /// Each pattern's own limits in this profile, indexed like `FuzzyAhoCorasick::patterns`.
+    pub(crate) pattern_limits: Box<[Option<FuzzyLimits>]>,
+    /// Whether any pattern carries its own limits. When false, the per-node limit lookup on the
+    /// search hot path is skipped entirely and `limits` are used directly.
+    pub(crate) has_pattern_limits: bool,
+    /// Per-node union of the edit budgets of every pattern whose path includes the node. Empty
+    /// unless some pattern carries its own limits. See [`NodeLimits`].
+    pub(crate) node_limits: Box<[NodeLimits]>,
+    /// Fast-path edit ceiling for the common case where `limits` only constrain total `edits`
+    /// (all per-type fields `None`). Set to that ceiling so the hot loop can check
+    /// `edits < max_edits_fast` / `edits <= max_edits_fast` without loading `limits` and branching
+    /// on five `Option<u8>` fields. `255` means "no fast path" — the limits have per-type
+    /// constraints or per-pattern limits exist, so the full `within_limits_*` machinery is still
+    /// required; `0` means exact-only.
+    pub(crate) max_edits_fast: u8,
+}
+
 /// A compiled, immutable fuzzy Aho–Corasick automaton.
 ///
 /// Built once from a set of [`Pattern`]s via [`FuzzyAhoCorasickBuilder`](crate::FuzzyAhoCorasickBuilder),
@@ -717,18 +765,16 @@ pub struct FuzzyAhoCorasick {
     pub(crate) patterns: Vec<Pattern>,
     /// Similarity data (ASCII table + non-ASCII fallback map)
     pub(crate) similarity: &'static Similarity,
-    /// Limits of errors
-    pub(crate) limits: Option<FuzzyLimits>,
     /// Weight
     pub(crate) penalties: FuzzyPenalties,
     /// Case insensitivity
     pub(crate) case_insensitive: bool,
-    /// Whether any pattern carries its own [`FuzzyLimits`]. When false, the per-node limit lookup on
-    /// the search hot path is skipped entirely and the global `limits` are used directly.
-    pub(crate) has_pattern_limits: bool,
-    /// Per-node union of the edit budgets of every pattern whose path includes the node. Empty
-    /// unless some pattern carries its own limits. See [`NodeLimits`].
-    pub(crate) node_limits: Vec<NodeLimits>,
+    /// The edit-limit profiles a search can run under, indexed by [`ProfileId`]. Entry `0` is
+    /// [`ProfileId::DEFAULT`]: the builder's [`fuzzy`](crate::FuzzyAhoCorasickBuilder::fuzzy) limits
+    /// plus each pattern's own [`Pattern::limits`]. Further entries come from
+    /// [`FuzzyAhoCorasickBuilder::profile`](crate::FuzzyAhoCorasickBuilder::profile). Every profile
+    /// shares the one trie; only the limit data differs.
+    pub(crate) profiles: Box<[LimitProfile]>,
     /// Which haystack bytes can begin a match, derived from the root's `edge_bits`. Precomputed
     /// once here rather than per search: enumerating the root's outgoing characters is a
     /// 128-iteration loop, which is real money on a short haystack.
@@ -741,13 +787,6 @@ pub struct FuzzyAhoCorasick {
     /// chain for suffix patterns entirely. Hoisted out of the haystack loop, so it costs one
     /// perfectly-predicted test per position rather than a node load.
     pub(crate) has_suffix_patterns: bool,
-    /// Fast-path edit ceiling for the common case where the global limits only constrain total
-    /// `edits` (all per-type fields `None`). Set to that ceiling so the hot loop can check
-    /// `edits < max_edits_fast` / `edits <= max_edits_fast` without loading `self.limits` and
-    /// branching on five `Option<u8>` fields. `255` means "no fast path" — either the limits are
-    /// `None` (exact-only, handled as `0` below), have per-type constraints, or per-pattern limits
-    /// exist, so the full `within_limits_*` machinery is still required.
-    pub(crate) max_edits_fast: u8,
     /// Multi-character mapping transitions, keyed by the node they apply from. Stored out-of-line
     /// (rather than on every `Node`) so the common no-mapping path keeps `Node` compact and pays
     /// only a single `is_empty()` check. Empty unless mappings were configured.
@@ -769,8 +808,11 @@ pub struct FuzzyAhoCorasick {
 impl fmt::Debug for FuzzyAhoCorasick {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = &mut f.debug_struct("FuzzyAhoCorasick");
-        if let Some(limits) = &self.limits {
+        if let Some(limits) = &self.profiles[0].limits {
             s = s.field("limits", limits);
+        }
+        if self.profiles.len() > 1 {
+            s = s.field("profiles", &self.profiles.len());
         }
         if self.case_insensitive {
             s = s.field("case_insensitive", &self.case_insensitive);

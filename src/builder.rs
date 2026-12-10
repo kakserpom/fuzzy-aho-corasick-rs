@@ -1,8 +1,8 @@
 use crate::grapheme::EdgeSkip;
-use crate::structs::{FxHashMap, NodeLimits, Similarity};
+use crate::structs::{FxHashMap, LimitProfile, NodeLimits, Similarity};
 use crate::{
     Edge, FuzzyAhoCorasick, FuzzyLimits, FuzzyPenalties, FuzzyReplacer, MappingTransition, Node,
-    Pattern,
+    Pattern, ProfileId,
 };
 use std::collections::VecDeque;
 use std::sync::LazyLock;
@@ -31,6 +31,20 @@ pub struct FuzzyAhoCorasickBuilder {
     /// Multi-character mapping rules `(seq_a, seq_b, score)`, applied bidirectionally.
     mappings: Vec<(String, String, f32)>,
     min_symbol_similarity: f32,
+    /// Extra edit-limit profiles, in [`ProfileId`] order starting at `1` (`0` is the default).
+    profiles: Vec<ProfileLimits>,
+}
+
+/// A profile's rule: each pattern's limits under it. See [`FuzzyAhoCorasickBuilder::profile`].
+type LimitsRule = Box<dyn Fn(&Pattern) -> Option<FuzzyLimits>>;
+
+/// A profile's rule, wrapped so the builder can stay `Debug`.
+struct ProfileLimits(LimitsRule);
+
+impl std::fmt::Debug for ProfileLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProfileLimits(..)")
+    }
 }
 
 impl FuzzyAhoCorasickBuilder {
@@ -46,6 +60,106 @@ impl FuzzyAhoCorasickBuilder {
             auto_beam: None,
             mappings: Vec::new(),
             min_symbol_similarity: 0.0,
+            profiles: Vec::new(),
+        }
+    }
+
+    /// Add an edit-limit profile: `limits` gives each pattern's limits under it (`None` = exact
+    /// only). Returns the id to select it with [`SearchOptions::profile`](crate::SearchOptions::profile).
+    ///
+    /// The trie does not depend on edit limits, so one automaton serves every profile; each adds
+    /// only its per-pattern limits and a few bytes of per-node budget. That replaces building one
+    /// automaton per limit setting over the same patterns. A search under a profile returns exactly
+    /// what an automaton built with those per-pattern limits would.
+    ///
+    /// A profile is independent of the builder's [`fuzzy`](Self::fuzzy) limits and of
+    /// [`Pattern::fuzzy`]: those make up [`ProfileId::DEFAULT`], and `limits` alone decides here.
+    ///
+    /// ```
+    /// use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits, SearchOptions};
+    /// let mut builder = FuzzyAhoCorasickBuilder::new().case_insensitive(true);
+    /// // Longer patterns tolerate more edits.
+    /// let loose = builder.profile(|p| Some(FuzzyLimits::new().edits(if p.grapheme_len >= 6 { 2 } else { 1 })));
+    /// let engine = builder.build(["ivanov", "petrov"]);
+    ///
+    /// let exact = engine.search("ivonav", &SearchOptions::new()).unwrap();
+    /// assert!(exact.is_empty());
+    /// let fuzzy = engine.search("ivonav", &SearchOptions::new().profile(loose)).unwrap();
+    /// assert_eq!(fuzzy.iter().next().unwrap().pattern.as_str(), "ivanov");
+    /// ```
+    ///
+    /// # Panics
+    /// If more than `u16::MAX` profiles are added.
+    pub fn profile(
+        &mut self,
+        limits: impl Fn(&Pattern) -> Option<FuzzyLimits> + 'static,
+    ) -> ProfileId {
+        self.profiles.push(ProfileLimits(Box::new(limits)));
+        ProfileId(u16::try_from(self.profiles.len()).expect("at most u16::MAX profiles"))
+    }
+
+    /// The search-time limit data of one profile, given each pattern's limits under it, the
+    /// engine-wide fallback, and each pattern's trie path (the nodes below the root it walks).
+    fn limit_profile(
+        node_count: usize,
+        paths: &[Vec<u32>],
+        pattern_limits: Box<[Option<FuzzyLimits>]>,
+        limits: Option<FuzzyLimits>,
+    ) -> LimitProfile {
+        // Per-node edit budgets, needed only when some pattern carries its own limits: the search
+        // gates a walk on the union of the budgets of every pattern that could still be completed
+        // from the node it is sitting at. See `NodeLimits` for why a single pattern's limits are not
+        // enough. Every pattern that passes through a node can be completed from it, so the node's
+        // gate covers all of them, not just the one ending there; the root is on every path. A
+        // pattern without limits of its own falls back to the engine-wide ones, and with none of
+        // those either it is exact and contributes a zero budget.
+        let has_pattern_limits = pattern_limits.iter().any(Option::is_some);
+        let mut node_limits: Vec<NodeLimits> = Vec::new();
+        if has_pattern_limits {
+            node_limits = vec![NodeLimits::default(); node_count];
+            let global = limits.as_ref().map(FuzzyLimits::effective_bounds);
+            for (path, own) in paths.iter().zip(&pattern_limits) {
+                let Some(bounds) = own.as_ref().map(FuzzyLimits::effective_bounds).or(global)
+                else {
+                    continue;
+                };
+                node_limits[0].union_with(bounds);
+                for &node in path {
+                    node_limits[node as usize].union_with(bounds);
+                }
+            }
+        }
+
+        // Fast-path edit ceiling: when the global limits only constrain total `edits` (all
+        // per-type fields `None`) and no pattern has its own limits, the hot loop can check
+        // `edits <= max_edits_fast` without loading the limits or branching on five
+        // `Option<u8>` fields. `255` disables the fast path (complex limits or per-pattern
+        // limits); `0` means exact-only (no limits set at all).
+        let max_edits_fast = if has_pattern_limits {
+            255
+        } else {
+            match &limits {
+                None => 0, // exact match only
+                Some(lim) => match lim.edits {
+                    Some(e)
+                        if lim.insertions.is_none()
+                            && lim.deletions.is_none()
+                            && lim.substitutions.is_none()
+                            && lim.swaps.is_none() =>
+                    {
+                        e
+                    }
+                    _ => 255,
+                },
+            }
+        };
+
+        LimitProfile {
+            limits,
+            pattern_limits,
+            has_pattern_limits,
+            node_limits: node_limits.into_boxed_slice(),
+            max_edits_fast,
         }
     }
 
@@ -193,31 +307,12 @@ impl FuzzyAhoCorasickBuilder {
             None,
         )];
 
-        // Per-node edit budgets, needed only when some pattern carries its own limits: the search
-        // gates a walk on the union of the budgets of every pattern that could still be completed
-        // from the node it is sitting at. See `NodeLimits` for why a single pattern's limits are not
-        // enough. Both vectors grow in lockstep with `nodes`, and stay empty otherwise.
-        let has_pattern_limits = patterns.iter().any(|p| p.limits.is_some());
-        let mut node_limits: Vec<NodeLimits> = Vec::new();
-        // Nodes on a path of some pattern that relies on the engine-wide limits rather than its own.
-        let mut needs_global_limits: Vec<bool> = Vec::new();
-        if has_pattern_limits {
-            node_limits = vec![NodeLimits::default(); nodes.len()];
-            needs_global_limits = vec![false; nodes.len()];
-        }
+        // Each pattern's path through the trie (the nodes below the root), which the per-profile
+        // edit budgets are folded along once the trie is complete.
+        let mut paths: Vec<Vec<u32>> = Vec::with_capacity(patterns.len());
 
         for (i, pattern) in patterns.iter().enumerate() {
             let mut current: usize = 0;
-            // The root is on every pattern's path, so it needs the same treatment as the nodes
-            // below -- the walk starts there, and with a zeroed budget every edit from the root
-            // would be refused.
-            if has_pattern_limits {
-                if let Some(lim) = &pattern.limits {
-                    node_limits[0].union_with(lim.effective_bounds());
-                } else {
-                    needs_global_limits[0] = true;
-                }
-            }
             let word_iter: Vec<String> = if self.case_insensitive {
                 UnicodeSegmentation::graphemes(pattern.pattern.as_str(), true)
                     .map(str::to_lowercase)
@@ -228,6 +323,7 @@ impl FuzzyAhoCorasickBuilder {
                     .collect()
             };
 
+            let mut path = Vec::with_capacity(word_iter.len());
             for (j, grapheme) in word_iter.iter().enumerate() {
                 let next = if let Some(&next_index) = nodes[current].transitions.get(grapheme) {
                     next_index as usize
@@ -244,29 +340,13 @@ impl FuzzyAhoCorasickBuilder {
                         #[cfg(debug_assertions)]
                         Some(grapheme),
                     ));
-                    if has_pattern_limits {
-                        node_limits.push(NodeLimits::default());
-                        needs_global_limits.push(false);
-                    }
                     new_index
                 };
 
                 // Track the first pattern to touch this node
                 nodes[next].pattern_index.get_or_insert(i);
 
-                // Every pattern that passes through a node can be completed from it, so the node's
-                // gate has to cover all of them, not just the one ending there. Merged here while
-                // the path is in hand. A pattern that carries no limits of its own falls back to
-                // the engine-wide ones, which are not settled yet -- those nodes are noted and
-                // folded in once `effective_limits` exists.
-                if has_pattern_limits {
-                    if let Some(lim) = &pattern.limits {
-                        node_limits[next].union_with(lim.effective_bounds());
-                    } else {
-                        needs_global_limits[next] = true;
-                    }
-                }
-
+                path.push(next as u32);
                 current = next;
 
                 let updated_weight = Self::pmf(pattern.weight, word_iter.len(), j + 1);
@@ -275,6 +355,7 @@ impl FuzzyAhoCorasickBuilder {
 
             nodes[current].output.push(i as u32);
             nodes[current].weight = nodes[current].weight.max(pattern.weight);
+            paths.push(path);
         }
 
         // build failure links...
@@ -355,20 +436,27 @@ impl FuzzyAhoCorasickBuilder {
         // "no fuzziness", so a pattern that sets no limits has to stay exact.
         let effective_limits = self.limits;
 
-        // Fold the engine-wide limits into every node that a limit-less pattern can be completed
-        // from, so those nodes gate on the fallback its own patterns resolve to. With no
-        // engine-wide limits either, such a pattern is exact, so those nodes keep a zero budget and
-        // no fuzzy walk is started from them.
-        if has_pattern_limits {
-            if let Some(lim) = effective_limits.as_ref() {
-                let global = lim.effective_bounds();
-                for (n, &needs) in needs_global_limits.iter().enumerate() {
-                    if needs {
-                        node_limits[n].union_with(global);
-                    }
-                }
-            }
+        // The limit data of every profile: the default one from the builder's and the patterns' own
+        // limits, then each extra profile from its rule. Built before the trie is compacted below.
+        let mut profiles = Vec::with_capacity(1 + self.profiles.len());
+        profiles.push(Self::limit_profile(
+            nodes.len(),
+            &paths,
+            patterns.iter().map(|p| p.limits.clone()).collect(),
+            effective_limits,
+        ));
+        for rule in &self.profiles {
+            profiles.push(Self::limit_profile(
+                nodes.len(),
+                &paths,
+                patterns
+                    .iter()
+                    .map(|p| (rule.0)(p).map(FuzzyLimits::finalize))
+                    .collect(),
+                None,
+            ));
         }
+        drop(paths);
 
         // Materialise the flat edge list the search hot path iterates over, now that the trie
         // (including any minimisation) is final. Order follows `transitions`' iteration order —
@@ -515,45 +603,30 @@ impl FuzzyAhoCorasickBuilder {
             }
         }
 
-        let has_pattern_limits = patterns.iter().any(|p| p.limits.is_some());
-
-        // Fast-path edit ceiling: when the global limits only constrain total `edits` (all
-        // per-type fields `None`) and no pattern has its own limits, the hot loop can check
-        // `edits <= max_edits_fast` without loading `self.limits` or branching on five
-        // `Option<u8>` fields. `255` disables the fast path (complex limits or per-pattern
-        // limits); `0` means exact-only (no limits set at all).
-        let max_edits_fast = if has_pattern_limits {
-            255
-        } else {
-            match &effective_limits {
-                None => 0, // exact match only
-                Some(lim) => match lim.edits {
-                    Some(e)
-                        if lim.insertions.is_none()
-                            && lim.deletions.is_none()
-                            && lim.substitutions.is_none()
-                            && lim.swaps.is_none() =>
-                    {
-                        e
-                    }
-                    _ => 255,
-                },
-            }
-        };
+        // Compact the finished trie. The build needs every edge in `transitions`, but the search
+        // only consults the map for a multi-byte grapheme (`Node::find_transition`,
+        // `Node::has_matching_edge_grapheme`): single-byte edges are answered from `edges` and
+        // `edge_bits`. Keeping the single-byte entries cost a hash table plus a heap-allocated
+        // `String` key per edge, which dominated the memory of a small automaton; an ASCII-only
+        // node now carries an empty map, which allocates nothing. Spare `Vec` capacity left over
+        // from the build is returned as well.
+        for node in &mut nodes {
+            node.transitions.retain(|grapheme, _| grapheme.len() > 1);
+            node.transitions.shrink_to_fit();
+            node.output.shrink_to_fit();
+        }
+        nodes.shrink_to_fit();
 
         let edge_skip = EdgeSkip::new(nodes[0].edge_bits);
         FuzzyAhoCorasick {
             nodes,
             patterns,
             similarity,
-            limits: effective_limits,
             penalties: self.penalties,
             case_insensitive: self.case_insensitive,
+            profiles: profiles.into_boxed_slice(),
             edge_skip,
             has_suffix_patterns,
-            has_pattern_limits,
-            node_limits,
-            max_edits_fast,
             mappings,
             beam_width: self.beam_width,
             auto_beam: self.auto_beam,

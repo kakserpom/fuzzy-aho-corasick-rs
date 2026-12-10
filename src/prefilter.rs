@@ -50,7 +50,9 @@
 //! See `examples/bitap_prototype.rs` for the standalone Bitap algorithm + a fuzzed correctness check.
 
 use crate::structs::FxHashMap;
-use crate::{FuzzyAhoCorasick, FuzzyLimits, FuzzyMatch, FuzzyMatches, SearchError, SearchOptions};
+use crate::{
+    FuzzyAhoCorasick, FuzzyLimits, FuzzyMatch, FuzzyMatches, ProfileId, SearchError, SearchOptions,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Longest pattern (in graphemes) the `u64` bit-vectors can hold.
@@ -117,9 +119,10 @@ struct BitapPattern {
     /// `O(text x patterns)` and made the pre-filter *slower* than a plain search once a corpus had
     /// more than a handful of patterns.
     ids: Vec<u8>,
-    /// Upper bound on Levenshtein distance implied by this pattern's edit limits, if any. Used to
-    /// tighten `k` below the penalty-derived bound; `None` means limits don't bound it.
-    k_limit: Option<usize>,
+    /// Upper bound on Levenshtein distance implied by this pattern's edit limits, if any, one per
+    /// edit-limit profile (indexed by [`ProfileId`]). Used to tighten `k` below the
+    /// penalty-derived bound; `None` means limits don't bound it.
+    k_limits: Box<[Option<usize>]>,
 }
 
 impl FuzzyAhoCorasick {
@@ -167,7 +170,7 @@ impl Prefiltered<'_> {
         haystack: &'a str,
         opts: &SearchOptions,
     ) -> Result<FuzzyMatches<'a>, SearchError> {
-        let mut matches = self.raw(haystack, opts.threshold)?;
+        let mut matches = self.raw(haystack, opts.threshold, opts.profile)?;
         matches.apply(opts.order, opts.overlap);
         Ok(matches)
     }
@@ -177,10 +180,11 @@ impl Prefiltered<'_> {
         &'a self,
         haystack: &'a str,
         threshold: f32,
+        profile: ProfileId,
     ) -> Result<FuzzyMatches<'a>, SearchError> {
         match &self.filter {
-            Some(filter) => filter.search_unsorted(self.engine, haystack, threshold),
-            None => self.engine.search_raw(haystack, threshold),
+            Some(filter) => filter.search_unsorted(self.engine, haystack, threshold, profile),
+            None => self.engine.search_raw(haystack, threshold, profile),
         }
     }
 }
@@ -230,12 +234,22 @@ impl BitapFilter {
                 }
                 ids.push(id as u8);
             }
-            let applicable = pat.limits.as_ref().or(engine.limits.as_ref());
+            let pattern_index = patterns.len();
+            let k_limits = engine
+                .profiles
+                .iter()
+                .map(|profile| {
+                    profile.pattern_limits[pattern_index]
+                        .as_ref()
+                        .or(profile.limits.as_ref())
+                        .and_then(k_from_limits)
+                })
+                .collect();
             patterns.push(BitapPattern {
                 m,
                 weight: pat.weight,
                 ids,
-                k_limit: applicable.and_then(k_from_limits),
+                k_limits,
             });
         }
 
@@ -307,7 +321,7 @@ impl BitapFilter {
 
     /// Effective edit budget for `pat` at this `threshold`, or `None` to fall back to full search
     /// (budget too large to stay selective).
-    fn k_for(&self, pat: &BitapPattern, threshold: f32) -> Option<usize> {
+    fn k_for(&self, pat: &BitapPattern, threshold: f32, profile: ProfileId) -> Option<usize> {
         let n = pat.m as f32;
         // Penalty budget a kept match may carry: (N - P)/N * weight >= threshold.
         let p_max = n * (1.0 - threshold / pat.weight);
@@ -319,7 +333,7 @@ impl BitapFilter {
             let k = (p_max * self.edit_cost_mult).floor() as usize;
             k
         };
-        let k = match pat.k_limit {
+        let k = match pat.k_limits[profile.index()] {
             Some(limit) => k_pen.min(limit),
             None => k_pen,
         };
@@ -331,13 +345,16 @@ impl BitapFilter {
         engine: &'a FuzzyAhoCorasick,
         haystack: &'a str,
         threshold: f32,
+        profile: ProfileId,
     ) -> Result<FuzzyMatches<'a>, SearchError> {
+        // An id the automaton doesn't have fails here, before `k_limits` is indexed with it.
+        engine.limit_profile(profile)?;
         // Decide budgets up front; any pattern needing an unbounded/huge k forces a full search.
         let mut ks = Vec::with_capacity(self.patterns.len());
         for pat in &self.patterns {
-            match self.k_for(pat, threshold) {
+            match self.k_for(pat, threshold, profile) {
                 Some(k) => ks.push(k),
-                None => return engine.search_raw(haystack, threshold),
+                None => return engine.search_raw(haystack, threshold, profile),
             }
         }
 
@@ -350,7 +367,7 @@ impl BitapFilter {
             Some((set, q, reach)) => qgram_windows(&set, q, reach, &ids, &mut windows),
             // Not selective enough to be worth running: a full search is the honest answer, and
             // saying so beats a filter that costs more than the thing it filters.
-            None => return engine.search_raw(haystack, threshold),
+            None => return engine.search_raw(haystack, threshold, profile),
         }
         if windows.is_empty() {
             return Ok(FuzzyMatches {
@@ -377,7 +394,7 @@ impl BitapFilter {
         // 26-letter alphabet. There the honest answer is to do the search.
         let covered: usize = merged.iter().map(|(s, e)| e - s).sum();
         if covered >= n {
-            return engine.search_raw(haystack, threshold);
+            return engine.search_raw(haystack, threshold, profile);
         }
 
         // Run the full engine on each window slice; collect the best match per (span, pattern).
@@ -386,7 +403,7 @@ impl BitapFilter {
             let bstart = offsets.byte(gs);
             let bend = offsets.byte(ge.min(n));
             let sub = &haystack[bstart..bend];
-            for m in engine.search_raw(sub, threshold)? {
+            for m in engine.search_raw(sub, threshold, profile)? {
                 let start = bstart + m.start;
                 let end = bstart + m.end;
                 let key = (start, end, m.pattern_index);
@@ -539,7 +556,7 @@ impl BitapFilter {
     /// `k` here is the budget `k_for` already derives from the threshold: the penalty a kept match
     /// may carry, divided by the cheapest penalty per edit, with a transposition charged two units
     /// so an alignment within `k` unit edits is within Levenshtein `k` and the lemma applies. A
-    /// per-pattern `k_limit` only shrinks it, which keeps the lemma valid.
+    /// per-pattern `k_limits` entry only shrinks it, which keeps the lemma valid.
     ///
     /// One table serves every pattern, so the scan is `O(n)` rather than `O(n x patterns)`. Using
     /// the *smallest* per-pattern `q` is the conservative choice: a smaller block is a weaker
