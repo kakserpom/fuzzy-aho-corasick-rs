@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-12
+
 ### Performance
 
 - **Dead-end filters on the per-pattern-limits path.** A child state that one more edit leaves
