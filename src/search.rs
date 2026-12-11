@@ -1428,6 +1428,28 @@ impl FuzzyAhoCorasick {
                 // 1) Same or similar symbol — only within the text
                 //
                 let is_last_edit = MAX_EDITS_FAST != 255 && edits + 1 >= MAX_EDITS_FAST;
+                // Per edit type: whether a child reached by one more edit of that type can edit no
+                // further, so it can only report or follow exact transitions — the condition for
+                // the dead-end filters below. On the fast path that is `is_last_edit`. On the
+                // limits path it is decided by this node's bounds, which cover every pattern still
+                // reachable and so every bound the child will be gated on (a child reaches a subset
+                // of those patterns): saturated here means saturated there.
+                let (last_sub, last_ins, last_del) = if MAX_EDITS_FAST == 255 {
+                    let b = profile.gate_bounds(node_limits);
+                    let saturated_after = |shift: u32| {
+                        let count = |s: u32| {
+                            ((packed_counts >> s) & 0xFF) as NumEdits + NumEdits::from(s == shift)
+                        };
+                        edits.saturating_add(1) >= b.edits
+                            || (count(0) >= b.insertions
+                                && count(8) >= b.deletions
+                                && count(16) >= b.substitutions
+                                && count(24) >= b.swaps)
+                    };
+                    (saturated_after(16), saturated_after(0), saturated_after(8))
+                } else {
+                    (is_last_edit, is_last_edit, is_last_edit)
+                };
                 // Compute current_ch once and reuse in both the exact-match section (inside
                 // `if j < text_len`) and the deletion section (outside it), avoiding a
                 // redundant `gs_first_char(j)` call per state.
@@ -1443,7 +1465,7 @@ impl FuzzyAhoCorasick {
                     // last edit level where dead-end filtering is applicable);
                     // for non-root states with exhausted edit budget, the
                     // substitution/insertion blocks are skipped, so this is dead.
-                    let next_ch_opt = if is_last_edit
+                    let next_ch_opt = if (last_sub || last_ins)
                         && (MAX_EDITS_FAST == 255 || edits < MAX_EDITS_FAST)
                         && j + 1 < text_len
                     {
@@ -1528,7 +1550,7 @@ impl FuzzyAhoCorasick {
                             // Dead-end filter: at the last edit level, the child state can
                             // only do exact match and output check. If the child has no
                             // output and no edge matching text[j+1], skip the push.
-                            if is_last_edit {
+                            if last_sub {
                                 let child = &trie[next_node as usize];
                                 if child.output.is_empty()
                                     && next_gs.is_none_or(|g| !child.has_matching_edge_grapheme(g))
@@ -1767,7 +1789,7 @@ impl FuzzyAhoCorasick {
                         } else {
                             edits < MAX_EDITS_FAST
                         }
-                        && !(is_last_edit
+                        && !(last_ins
                             && output.is_empty()
                             && next_gs.is_none_or(|g| !node_ref.has_matching_edge_grapheme(g)))
                     {
@@ -1828,7 +1850,7 @@ impl FuzzyAhoCorasick {
                     // and output check. If the child has no output and no edge matching
                     // the current text char, it's a dead end — skip the push to avoid
                     // wasted pop+dedup+find_transition work.
-                    let current_ch_opt = if is_last_edit && j < text_len {
+                    let current_ch_opt = if last_del && j < text_len {
                         Some(current_ch)
                     } else {
                         None
@@ -1836,7 +1858,7 @@ impl FuzzyAhoCorasick {
                     let current_gs = current_ch_opt.map(|_| graphemes.gs_text(j as usize));
                     for edge in edges {
                         let next_node2 = edge.next();
-                        if is_last_edit {
+                        if last_del {
                             let child = &self.nodes[next_node2 as usize];
                             if child.output.is_empty()
                                 && current_gs.is_none_or(|g| !child.has_matching_edge_grapheme(g))
