@@ -592,8 +592,8 @@ impl BitapFilter {
                 key |= u64::from(id) << (8 * t);
             }
             set.insert(key);
-            for t in q_pat..pat.m {
-                key = (key >> 8) | (u64::from(pat.ids[t]) << (8 * (q_pat - 1)));
+            for &id in &pat.ids[q_pat..pat.m] {
+                key = (key >> 8) | (u64::from(id) << (8 * (q_pat - 1)));
                 set.insert(key);
             }
         }
