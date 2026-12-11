@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Performance
+
+- **Dead-end filters on the per-pattern-limits path.** A child state that one more edit leaves
+  unable to edit again can only report or follow exact transitions, so when it has no output and no
+  edge for the next haystack grapheme it is skipped instead of queued. This filter only ran when every
+  pattern shared one total edit budget (the fast path); with per-pattern or per-type limits it was
+  off, though those searches are the widest. It now decides saturation from the node's edit bounds —
+  the union over every pattern still reachable, so at least the child's — per edit type
+  (substitution, insertion, deletion). Results are unchanged (the brute-force reference tests pass,
+  also with 100x their random cases). In a downstream name-screening index, whose automata carry
+  per-pattern limits, batch screening got 14-23% faster.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
