@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-13
+
+### Fixed
+
+- **Dedup table sizing.** The initial size of the per-window state-dedup table was chosen by an
+  inverted condition: the exact and one-edit searches, which never probe it, got the sized table,
+  while the multi-edit searches that rely on it started at the 8-slot minimum and grew by rehashing.
+  Results are unchanged (the table only deduplicates).
+
 ## [0.6.1] - 2026-12-12
 
 ### Performance
