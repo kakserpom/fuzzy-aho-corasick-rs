@@ -1,4 +1,3 @@
-use crate::PatternIndex;
 use crate::grapheme::EdgeSkip;
 use std::collections::HashMap;
 use std::fmt;
@@ -249,14 +248,71 @@ pub(crate) struct MappingTransition {
 ///
 /// Field order is deliberate: the hot-path fields (`edges`, `output`, prune
 /// coefficients) are placed first so they share a single L1 cache line.
+/// A node's outgoing edges keyed by grapheme (see [`Node::transitions`]): a hash map behind one
+/// pointer, absent while empty. The finished automaton keeps only multi-byte edges here, so almost
+/// every node has none, and an inline map would cost each of them 32 bytes.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Transitions(Option<Box<FxHashMap<String, u32>>>);
+
+impl Transitions {
+    #[inline]
+    pub(crate) fn get(&self, grapheme: &str) -> Option<u32> {
+        self.0.as_ref()?.get(grapheme).copied()
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, grapheme: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|map| map.contains_key(grapheme))
+    }
+
+    pub(crate) fn insert(&mut self, grapheme: String, next: u32) {
+        self.0.get_or_insert_default().insert(grapheme, next);
+    }
+
+    /// The edges, in the map's iteration order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &u32)> {
+        self.0.iter().flat_map(|map| map.iter())
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &u32> {
+        self.iter().map(|(_, next)| next)
+    }
+
+    /// Keep the edges `keep` accepts, and free what the rest held.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        if let Some(map) = self.0.as_mut() {
+            map.retain(|grapheme, _| keep(grapheme));
+            map.shrink_to_fit();
+            if map.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |map| map.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone, Debug)]
 // Field order is load-bearing, hence `repr(C)`: the five fields read on *every* expanded state --
 // the edge list, the edge bitmap, the output list and the two pruning floats -- occupy the first 64
-// bytes and so share one cache line. Left to its own reordering, adding `dense` shuffled them and
-// cost 3.6% on a 4-pattern corpus (15 paired rounds, 0/15 in favour) even though the struct stayed
-// 128 bytes: `Node` spans two cache lines, and which fields share one matters more here than the
-// total size. `dense` sits just past the boundary because it is only read on a *hit*, after the
-// bitmap has already rejected the misses that dominate a narrow automaton.
+// bytes and so sit together. Left to its own reordering, adding `dense` shuffled them and cost
+// 3.6% on a 4-pattern corpus (15 paired rounds, 0/15 in favour) at an unchanged struct size:
+// which fields are neighbours matters more here than the total size. `dense` sits just past that
+// group because it is only read on a *hit*, after the bitmap has already rejected the misses that
+// dominate a narrow automaton.
+//
+// The cold tail is 32 bytes (`dense`, `weight`, `fail`, `transitions`), for 96 in all; a wide
+// automaton is mostly nodes, so their size is its memory.
 //
 // If a field joins the hot group, check the arithmetic still fits 64 bytes: a `Box<[T]>` is 16 and a
 // `Vec<T>` is 24, which is why `edges` is boxed and `output` is not (it is pushed during trie
@@ -267,10 +323,10 @@ pub(crate) struct Node {
     /// `transitions` in a final build pass; must be kept consistent with it.
     ///
     /// A boxed slice rather than a `Vec`: nothing mutates it after the final pass, and the 8 bytes
-    /// it saves are what pay for [`Node::dense`. `Node` is 128 bytes because of the `u128`
-    /// `edge_bits` alignment, and every field that does not fit in that budget costs the whole
-    /// search measurable cache density -- adding `dense` to a `Vec`-based `Node` pushed it to 144
-    /// and gave back 5% on narrow pattern sets, where no table is built at all.
+    /// it saves are what pay for [`Node::dense`]. `Node`'s size is a multiple of 16 because of the
+    /// `u128` `edge_bits` alignment, and every field that does not fit in the budget costs the
+    /// whole search measurable cache density -- adding `dense` to a `Vec`-based `Node` cost 16
+    /// bytes and gave back 5% on narrow pattern sets, where no table is built at all.
     pub(crate) edges: Box<[Edge]>,
 
     /// Bitmap of this node's single-byte (ASCII) edge chars: bit `i` set iff `edges` contains an
@@ -329,12 +385,10 @@ pub(crate) struct Node {
     pub(crate) fail: u32,
 
     // ---- cold fields (second cache line) ----
-    pub(crate) pattern_index: Option<PatternIndex>,
-
     /// Outgoing edges keyed by the next grapheme. Holds every edge while the trie is built; the
     /// finished automaton keeps only the multi-byte ones, the only ones the search looks up here
     /// (single-byte edges are resolved from `edges` / `edge_bits`).
-    pub(crate) transitions: FxHashMap<String, u32>,
+    pub(crate) transitions: Transitions,
 
     /// Index of the parent state – only present in *debug* builds to make
     /// visualising / debugging the trie easier.
@@ -557,8 +611,7 @@ impl Node {
         #[cfg(debug_assertions)] grapheme: Option<&str>,
     ) -> Node {
         Self {
-            pattern_index: None,
-            transitions: FxHashMap::default(),
+            transitions: Transitions::default(),
             edges: Box::default(),
             edge_bits: 0,
             dense: None,
@@ -593,7 +646,7 @@ impl Node {
             }
             return None;
         }
-        self.transitions.get(grapheme).copied()
+        self.transitions.get(grapheme)
     }
 
     /// Whether any outgoing edge starts with the grapheme `g` -- the exact answer, for a grapheme

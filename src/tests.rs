@@ -2272,7 +2272,7 @@ fn finished_trie_keeps_only_multibyte_transitions() {
         mixed
             .nodes
             .iter()
-            .flat_map(|n| n.transitions.keys())
+            .flat_map(|n| n.transitions.iter().map(|(grapheme, _)| grapheme))
             .all(|g| g.len() > 1)
     );
     let opts = SearchOptions::new().threshold(0.6);
@@ -2431,4 +2431,10 @@ fn profile_matches_dedicated_automaton() {
         ));
     }
     assert!(compared > 1000);
+}
+
+/// `Node` is the unit the search streams through; its size is part of the memory/speed budget.
+#[test]
+fn node_is_96_bytes() {
+    assert_eq!(std::mem::size_of::<crate::structs::Node>(), 96);
 }

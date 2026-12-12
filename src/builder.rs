@@ -325,7 +325,7 @@ impl FuzzyAhoCorasickBuilder {
 
             let mut path = Vec::with_capacity(word_iter.len());
             for (j, grapheme) in word_iter.iter().enumerate() {
-                let next = if let Some(&next_index) = nodes[current].transitions.get(grapheme) {
+                let next = if let Some(next_index) = nodes[current].transitions.get(grapheme) {
                     next_index as usize
                 } else {
                     let new_index = nodes.len();
@@ -342,9 +342,6 @@ impl FuzzyAhoCorasickBuilder {
                     ));
                     new_index
                 };
-
-                // Track the first pattern to touch this node
-                nodes[next].pattern_index.get_or_insert(i);
 
                 path.push(next as u32);
                 current = next;
@@ -387,7 +384,7 @@ impl FuzzyAhoCorasickBuilder {
                     fail = nodes[fail as usize].fail;
                 }
 
-                let fallback = *nodes[fail as usize].transitions.get(&g).unwrap_or(&0);
+                let fallback = nodes[fail as usize].transitions.get(&g).unwrap_or(0);
                 nodes[next as usize].fail = fallback;
 
                 // NB: a node's `output` deliberately holds only the patterns that end *at* that
@@ -578,7 +575,7 @@ impl FuzzyAhoCorasickBuilder {
                     let mut cur: usize = start;
                     let mut ok = true;
                     for g in pat {
-                        if let Some(&nx) = nodes[cur].transitions.get(g) {
+                        if let Some(nx) = nodes[cur].transitions.get(g) {
                             cur = nx as usize;
                         } else {
                             ok = false;
@@ -611,12 +608,13 @@ impl FuzzyAhoCorasickBuilder {
         // node now carries an empty map, which allocates nothing. Spare `Vec` capacity left over
         // from the build is returned as well.
         for node in &mut nodes {
-            node.transitions.retain(|grapheme, _| grapheme.len() > 1);
-            node.transitions.shrink_to_fit();
+            node.transitions.retain(|grapheme| grapheme.len() > 1);
             node.output.shrink_to_fit();
         }
         nodes.shrink_to_fit();
 
+        let mut patterns = patterns;
+        patterns.shrink_to_fit();
         let edge_skip = EdgeSkip::new(nodes[0].edge_bits);
         FuzzyAhoCorasick {
             nodes,
