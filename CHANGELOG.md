@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-13
+
+### Performance
+
+- **Smaller trie nodes.** A node is 96 bytes instead of 128: the grapheme-keyed transition map,
+  which the finished automaton keeps only for multi-byte edges (so almost never), sits behind a
+  pointer instead of inline, and a field that was written at build time but never read is gone.
+  The fields read on every expanded state keep their layout. A wide automaton is mostly nodes:
+  one of 273k short patterns (1.2M nodes) drops from 153 to 115 MB. Search speed is unchanged.
+- **Exact pattern storage.** The automaton's pattern list no longer keeps the spare capacity it
+  grew with (up to half as much again).
+
 ## [0.6.2] - 2026-12-13
 
 ### Fixed
