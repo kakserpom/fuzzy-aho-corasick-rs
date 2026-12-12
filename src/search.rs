@@ -1111,10 +1111,7 @@ impl FuzzyAhoCorasick {
         // constant and every `if dedup` below is eliminated before codegen -- the exact and one-edit
         // searches carry no hashing and no per-window reset at all, not a runtime branch.
         let dedup = dedup_needed(MAX_EDITS_FAST, MAPPINGS);
-        let mut visited = DedupTable::new(if !dedup {
-            // Never probed: the exact and one-edit searches need no dedup (see `dedup_needed`).
-            0
-        } else {
+        let mut visited = DedupTable::new(if dedup {
             // Size for the states one window is expected to expand. The dead-end filter keeps
             // that well below the raw branching factor, and the table grows itself if a window
             // turns out to be wider, so this only has to avoid the first few rehashes.
@@ -1124,6 +1121,9 @@ impl FuzzyAhoCorasick {
                 _ => 256,
             };
             (text_len as usize * 4).clamp(16, cap).next_power_of_two()
+        } else {
+            // Never probed: the exact and one-edit searches need no dedup (see `dedup_needed`).
+            0
         });
 
         // Global penalty ceiling, used for the cheap push-time guards below: a state carrying more
