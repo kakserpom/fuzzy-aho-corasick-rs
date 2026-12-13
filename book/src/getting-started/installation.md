@@ -4,7 +4,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = "0.6"
+fuzzy-aho-corasick = "0.7"
 ```
 
 Or with `cargo add`:
@@ -13,8 +13,19 @@ Or with `cargo add`:
 cargo add fuzzy-aho-corasick
 ```
 
-The crate has a single runtime dependency ([`unicode-segmentation`](https://crates.io/crates/unicode-segmentation))
-and builds on stable Rust (edition 2024).
+The crate has two runtime dependencies ([`unicode-segmentation`](https://crates.io/crates/unicode-segmentation)
+and [`memchr`](https://crates.io/crates/memchr)) and builds on stable Rust (edition 2024).
+
+## Optional features
+
+| Feature | Adds |
+| --- | --- |
+| `diacritics` | [`fold_diacritics`](../building/builder.md#folding-case-and-diacritics): a letter and its accented variants match exactly. Off by default; depends on [`unicode-normalization`](https://crates.io/crates/unicode-normalization). |
+
+```toml
+[dependencies]
+fuzzy-aho-corasick = { version = "0.7", features = ["diacritics"] }
+```
 
 Then bring the common types into scope:
 

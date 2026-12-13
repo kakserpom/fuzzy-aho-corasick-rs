@@ -37,12 +37,20 @@ reader perceives as a single character: `a`, `é`, `😀`, or a base letter plus
 Pattern length `N`, which drives scoring, is measured in grapheme clusters, and edits act on whole
 grapheme clusters.
 
+Two grapheme clusters are the same symbol only if they are the same text. The precomposed `é`, the
+decomposed `e` + U+0301 and the plain `e` are three symbols: `café` in one spelling does not match
+`café` in the other exactly, and standing one in for another is a substitution. A grapheme of
+several code points has no entry in the [similarity table](../similarity/custom.md) (which is of
+single code points), so such a substitution costs the full penalty. To treat a letter's accented
+forms as one symbol, turn on [`fold_diacritics`](../building/builder.md#folding-case-and-diacritics).
+
 ## Case folding
 
 With [`case_insensitive(true)`](../building/builder.md) the engine folds case in a Unicode-aware way
 (`str::to_lowercase` per grapheme), so `Straße`, `STRASSE`-style and Greek/Cyrillic case differences
 match as you'd expect. Folding is applied identically to the patterns at build time and to the
-haystack at search time.
+haystack at search time. [`fold_diacritics`](../building/builder.md#folding-case-and-diacritics)
+works the same way for accents.
 
 ## Where matching starts and stops
 

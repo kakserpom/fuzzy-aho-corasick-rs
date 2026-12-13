@@ -19,7 +19,8 @@ let engine = FuzzyAhoCorasickBuilder::new()
 | --- | --- |
 | `fuzzy(FuzzyLimits)` | Global default edit limits for every pattern. |
 | `penalties(FuzzyPenalties)` | Cost of each edit type. See [Penalties](penalties.md). |
-| `case_insensitive(bool)` | Unicode-aware case folding. |
+| `case_insensitive(bool)` | Unicode-aware case folding. See [Folding](#folding-case-and-diacritics). |
+| `fold_diacritics(bool)` | A letter and its accented variants match exactly (`diacritics` feature). See [Folding](#folding-case-and-diacritics). |
 | `similarity(&'static Similarity)` | Custom symbol similarity table. See [Custom Similarity](../similarity/custom.md). |
 | `min_symbol_similarity(f32)` | Reject substitutions below a per-symbol floor. See [Weakest-Link Floor](../similarity/floor.md). |
 | `mapping(a, b)` / `mapping_scored(a, b, s)` | Multi-character equivalences. See [Mappings](../similarity/mappings.md). |
@@ -56,6 +57,46 @@ The semantics:
 Limits are a hard filter applied before the threshold, and they bound the worst-case search space —
 tighter limits explore fewer states. A candidate that would exceed any applicable limit is never
 produced.
+
+## Folding: case and diacritics
+
+Two settings make graphemes that differ only in form the *same* symbol. Folded graphemes take the
+exact transition, so the difference costs no penalty and no edit — it works even with no `fuzzy(..)`
+limits at all — and it is applied identically to the patterns at build time and to the haystack at
+search time. Spans are always reported on the haystack as given.
+
+- **`case_insensitive(true)`** lower-cases each grapheme (`str::to_lowercase`).
+- **`fold_diacritics(true)`** drops a letter's combining marks, whether the letter came precomposed
+  (`é`) or as a base and a mark (`e` + U+0301): `e`, `é`, `ë`, `ę` and every decomposed spelling of
+  them are one symbol. It needs the `diacritics` [feature](../getting-started/installation.md#optional-features).
+
+```rust
+# #[cfg(feature = "diacritics")]
+# {
+use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, SearchOptions};
+
+let engine = FuzzyAhoCorasickBuilder::new()
+    .fold_diacritics(true)
+    .build(["José", "Zoë"]);
+// No edits are allowed, yet every spelling of the accents matches.
+let found = engine.search("Jose, Jose\u{301} and Zoe", &SearchOptions::new()).unwrap();
+assert_eq!(found.len(), 3);
+assert!(found.iter().all(|m| m.edits == 0 && m.similarity == 1.0));
+# }
+```
+
+What diacritic folding covers:
+
+- **Latin, Greek and Cyrillic letters.** In other scripts a combining mark is part of how a syllable
+  is written (an Indic vowel sign, an Arabic vowel point) rather than an accent on a letter, and is
+  left alone.
+- **Letters Unicode composes from a base and a mark** — including ones an alphabet counts as letters
+  of their own: `ñ` matches `n`, `ё` matches `е`, `й` matches `и`.
+- **Not letters without a canonical decomposition:** `ø`, `ł`, `ß`, `æ` stay as they are. Give those
+  a [mapping](../similarity/mappings.md) or a [similarity](../similarity/custom.md).
+
+Without folding, `é` and `e` + U+0301 are two different symbols, and neither is `e`: matching one
+for another is a substitution like any other (see [the matching model](../concepts/model.md)).
 
 ## Global vs. per-pattern limits
 

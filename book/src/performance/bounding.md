@@ -53,3 +53,10 @@ An explicit `beam_width` always takes precedence over `auto_beam`.
 If a search is unexpectedly slow, you are almost always combining a high edit budget with a low
 threshold. Raising the threshold or tightening [limits](../building/builder.md) is the first fix;
 `auto_beam` is the belt-and-braces one.
+
+## A beam and shared searches
+
+A beam keeps the best states of the whole frontier, so which of a pattern's matches survive depends
+on the other patterns in the automaton. Without a beam they do not, which is what lets several
+automata [share one search](../searching/search.md#sharing-one-search-between-automata); with a beam
+that sharing is not valid.

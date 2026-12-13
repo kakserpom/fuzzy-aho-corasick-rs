@@ -1,3 +1,39 @@
+# Migrating from 0.6.x to 0.7.0
+
+Version 0.7.0 has no breaking API change: code that compiled against 0.6 compiles against 0.7. It is
+a minor version because **search results change** for patterns or haystacks containing a grapheme of
+several code points — in practice a letter followed by a combining accent (`e` + U+0301), also a
+flag or an emoji with a modifier. Text made of single code points, ASCII or not (`é` precomposed,
+`я`, `日`), matches exactly as before.
+
+In 0.6 such a grapheme was represented by its first code point in several places, so it was taken
+for the plain letter it begins with. In 0.7 it is a symbol of its own:
+
+1. **It no longer matches the plain letter exactly.** A pattern `e` + U+0301 could be reported as an
+   exact match of `e` (or not, depending on the automaton's other patterns), and the same on the
+   haystack side.
+2. **It no longer changes what other patterns match.** A pattern with such a grapheme could cost a
+   neighbouring pattern in the same automaton an edit — or, at the edit limit, its match.
+3. **Substituting it costs the full penalty.** It used to be a substitution of similarity `1.0`
+   against anything sharing its first code point — an edit with no penalty.
+4. **A one-edit or exact search no longer misses it.** A window starting with such a grapheme was
+   skipped by the one-edit search, and the exact search could fail to find a pattern containing one.
+
+If you relied on (1) or (3) to match accented and unaccented spellings of a word, that is now a
+setting: enable the `diacritics` feature and call `fold_diacritics(true)`, which makes a letter and
+all its accented forms — precomposed or not — one symbol, matched exactly at no penalty and no edit:
+
+```toml
+fuzzy-aho-corasick = { version = "0.7", features = ["diacritics"] }
+```
+
+```rust
+let engine = FuzzyAhoCorasickBuilder::new().fold_diacritics(true).build(patterns);
+```
+
+New in 0.7.0, all additive: `FuzzyMatches::from_matches` and a public `FuzzyMatches::apply`, for
+sharing one search between automata that hold some of the same patterns.
+
 # Migrating from 0.5.x to 0.6.0
 
 Version 0.6.0 adds edit-limit profiles (`FuzzyAhoCorasickBuilder::profile`, `SearchOptions::profile`)

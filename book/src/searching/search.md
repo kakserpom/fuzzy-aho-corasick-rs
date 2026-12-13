@@ -96,6 +96,60 @@ let found: Vec<&str> = matches.iter().map(|m| m.pattern.as_str()).collect();
 assert!(found.contains(&"hello") && found.contains(&"world"));
 ```
 
+## Sharing one search between automata
+
+What a pattern matches in a haystack — every span above the threshold, with its best similarity —
+does not depend on which other patterns are in the automaton. So when the same haystack has to be
+searched by many automata that hold some of the same patterns (one small automaton per record, say,
+with the records sharing most of their tokens), it is cheaper to search **one** automaton over all
+their distinct patterns and hand each automaton the matches of its own:
+
+1. Build an automaton over the distinct patterns, with the same settings, and search it with the
+   default `Order::Unsorted` / `Overlap::Keep`: that is every match above the threshold.
+2. For each original automaton, collect the matches of its patterns, with `pattern` and
+   `pattern_index` set to its own, into [`FuzzyMatches::from_matches`].
+3. Rank and resolve them with [`FuzzyMatches::apply`] — the result is what that automaton's own
+   `search` with those options returns.
+
+```rust
+use fuzzy_aho_corasick::{
+    FuzzyAhoCorasickBuilder, FuzzyLimits, FuzzyMatch, FuzzyMatches, Order, Overlap, SearchOptions,
+};
+
+let build = |patterns: &[&str]| {
+    FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(1))
+        .build(patterns.iter().copied())
+};
+let one = build(&["ivanov", "ivan"]);
+let shared = build(&["ivanov", "ivan", "petrov", "petr"]);
+
+let hay = "ivan ivanof";
+let raw = shared.search(hay, &SearchOptions::new().threshold(0.7)).unwrap();
+let own: Vec<FuzzyMatch> = one
+    .patterns()
+    .iter()
+    .enumerate()
+    .flat_map(|(pattern_index, pattern)| {
+        raw.iter()
+            .filter(move |m| m.pattern.pattern == pattern.pattern)
+            .map(move |m| FuzzyMatch { pattern_index, pattern, ..m.clone() })
+    })
+    .collect();
+let mut assembled = FuzzyMatches::from_matches(hay, own);
+assembled.apply(Order::Default, Overlap::NonOverlapping);
+
+let direct = one
+    .search(hay, &SearchOptions::new().threshold(0.7).sorted().non_overlapping())
+    .unwrap();
+assert_eq!(assembled.inner, direct.inner);
+```
+
+This holds for every setting except a **beam**: [`beam_width`](../performance/bounding.md) (and
+`auto_beam` once its budget is spent) keeps the best states of the whole frontier, whichever patterns
+they belong to, so with a beam a pattern's matches do depend on its neighbours and a search must not
+be shared.
+
 ## Working with the results
 
 [`FuzzyMatches`] derefs to `&[FuzzyMatch]` and supports `iter()`, `iter_mut()`, `len()`,
@@ -112,6 +166,8 @@ Each [`FuzzyMatch`] carries `pattern_index`, `pattern`, `start`/`end` (byte offs
 `edits`).
 
 [`FuzzyMatches`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.FuzzyMatches.html
+[`FuzzyMatches::from_matches`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.FuzzyMatches.html#method.from_matches
+[`FuzzyMatches::apply`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.FuzzyMatches.html#method.apply
 [`FuzzyMatch`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.FuzzyMatch.html
 [`SearchError`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/enum.SearchError.html
 [`SearchOptions`]: https://docs.rs/fuzzy-aho-corasick/latest/fuzzy_aho_corasick/structs/struct.SearchOptions.html

@@ -38,29 +38,47 @@ Several mechanisms keep the exponential-looking exploration in check:
   edit counts down to the lowest-penalty representative.
 - **Pruning ceilings.** Each node stores coefficients for the best score still reachable through it,
   so a state whose penalty already exceeds what any reachable pattern could tolerate — at the current
-  threshold — is dropped along with its entire subtree.
-- **Push-time guards.** Cheap penalty checks reject an edit before a state is even enqueued. At the
-  last edit level, a *dead-end filter* additionally skips pushes whose child node can neither emit a
-  match nor advance — a linear scan of that node's (few) edges, chosen over a stored bitmap to keep
-  each node small.
+  threshold — is dropped along with its entire subtree. The ceiling also knows how much text is
+  left: a pattern longer than the node's depth plus the remaining haystack cannot be completed
+  without deletions, which cost more than the tolerance its extra length adds, so near the end of
+  the haystack the ceiling is that of a shorter pattern. (Not with mappings, which let several
+  pattern graphemes take one of the haystack's.)
+- **Push-time guards.** A child state is tested against its own node's ceiling before it is
+  enqueued, so a state that could only be dropped never reaches the queue or the visited-set. At
+  the last edit level, a *dead-end filter* additionally skips pushes whose child node can neither
+  emit a match nor advance — a linear scan of that node's (few) edges, chosen over a stored bitmap
+  to keep each node small. (With a beam the ceiling is tested when a state is expanded instead, so
+  that the beam selects among the states it always had.)
 - **Edit-limit specialization.** Common whole-edit budgets (1–6, and unlimited) are compiled to
   specialized code paths at build time, so limit checks fold into comparisons the branch predictor
   learns immediately. A 1-edit search further skips most start windows outright via a two-character
   reachability test.
 - **Zero-allocation ASCII fast path.** All-ASCII haystacks and patterns are matched byte-by-byte
   without grapheme segmentation or case-folded copies, and exact transitions resolve to a linear scan
-  of a compact per-node edge array rather than a hash lookup.
+  of a compact per-node edge array rather than a hash lookup. An edge is looked up by a single
+  `char` only when that `char` is the whole grapheme on both sides; a grapheme of several is looked
+  up whole.
 - **Compact state.** Node indices and grapheme positions are `u32` and the four edit counts pack into
   a single word, keeping the per-state footprint small and cache-dense. A haystack with more than
   `u32::MAX` graphemes can't be indexed this way, so [`search`](../searching/search.md) rejects it
   with `Err(SearchError::HaystackTooLarge)` (rather than truncating to wrong offsets); such inputs
   belong on the [streaming path](../streaming/search.md).
-- **Compact automaton.** Each `Edge` is 8 bytes — `first_char` plus a target node index whose spare
-  high bit doubles as the single-ASCII-byte marker (a separate `u8` would cost 4 bytes of padding
-  under `char`'s alignment) — and each `Node` is 112 bytes, so large automata (tens of millions of
-  nodes) stay in the hundreds of MB rather than gigabytes.
+- **Compact automaton.** Each `Edge` is 8 bytes — the grapheme as a `char` (a reserved one for a
+  grapheme of several) plus a target node index whose spare high bit doubles as the
+  single-ASCII-byte marker (a separate `u8` would cost 4 bytes of padding under `char`'s alignment)
+  — and each `Node` is 96 bytes, so large automata (tens of millions of nodes) stay in the hundreds
+  of MB rather than gigabytes.
 - **[Beam / auto-beam](../performance/bounding.md).** Optional caps bound the frontier for
   pathological inputs.
+
+## Independent patterns
+
+Every pruning rule above is a bound over the patterns still reachable from a node, so adding
+patterns to an automaton only loosens it; a reported match is checked against its own pattern's
+limits and the threshold; and the order in which one pattern's states are visited depends on its own
+path alone. Together these make a pattern's matches independent of its neighbours, which is what
+[sharing a search](../searching/search.md#sharing-one-search-between-automata) rests on. A beam is
+the exception. The test suite holds the engine to this over its configurations.
 
 ## Scoring
 

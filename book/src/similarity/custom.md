@@ -49,6 +49,9 @@ lookup table for ASCII pairs, falling back to the map for non-ASCII.
   reproduce them in your map.
 - **Single symbols only.** The table maps one symbol to one symbol. For equivalences spanning several
   graphemes (ligatures, transliterations), use [multi-character mappings](mappings.md).
+- **Single code points only.** A grapheme of several code points — a letter followed by a combining
+  accent — is similar to nothing, whatever its first code point. To match accented forms of a
+  letter, fold them with [`fold_diacritics`](../building/builder.md#folding-case-and-diacritics).
 - **Interaction with the floor.** A high similarity makes a substitution cheap; the
   [weakest-link floor](floor.md) can still reject substitutions whose similarity is below a threshold
   regardless of how the overall score comes out.

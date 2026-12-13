@@ -6,6 +6,62 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
+Search results change for text containing a grapheme of several code points (a letter followed by
+a combining accent); see `MIGRATING.md`. No API is removed or changed.
+
+### Fixed
+
+- **A grapheme of several code points is no longer taken for its first.** Without mappings the
+  fuzzy search found an exact transition by comparing first `char`s, so an edge for `a` + U+0301
+  could be taken for the exact transition on `a` (depending on edge order), and the plain `a`'s own
+  edge then became a zero-penalty substitution. A pattern with a combining accent thereby changed
+  what the other patterns of its automaton matched, costing them an edit and, at the limit, the
+  match. The same held for a decomposed accented letter in the haystack.
+- **The one-edit window pre-skip and the exact search** consulted the ASCII edge bitmap with the
+  first `char` of a haystack grapheme: a window starting with a letter plus a combining accent was
+  skipped, and an exact pattern containing one was not found unless another pattern had an edge for
+  the plain letter.
+- **Substituting such a grapheme is no longer free.** It compared equal to anything sharing its
+  first `char` — similarity `1.0`, an edit without a penalty. A grapheme of several code points is
+  now represented by a reserved `char` and is similar to nothing, like a precomposed letter absent
+  from the similarity table.
+- **The node-size test** is release-only; a debug build's nodes carry extra fields.
+
+### Added
+
+- **`fold_diacritics`** (feature `diacritics`, off by default): a letter and its accented variants
+  — precomposed or with combining marks — are one symbol, matched exactly at no penalty and without
+  spending an edit, the way case is under `case_insensitive`. Latin, Greek and Cyrillic letters;
+  spans stay on the haystack as given. Depends on `unicode-normalization`.
+- **`FuzzyMatches::from_matches`** and a public **`FuzzyMatches::apply`**, for sharing one search
+  between automata that hold some of the same patterns: search an automaton over their distinct
+  patterns once, then assemble, rank and resolve each automaton's own result.
+
+### Performance
+
+- **A state over its node's ceiling is dropped before it is queued.** It used to be queued and
+  entered in the dedup table first; on an automaton of many patterns, whose root ceiling (all the
+  push-time guards knew) is far looser than most nodes', that was close to half of all states.
+- **The ceiling accounts for the text left.** A pattern longer than the node's depth plus the
+  remaining haystack needs deletions that cost more than the tolerance its length adds, so near the
+  end of the haystack the ceiling is that of a shorter pattern. Not with mappings.
+
+  Together, on real name-screening searches: 28% less time against automata of some 160 patterns,
+  9% against ones of some 15. Results are unchanged; neither applies with a beam.
+
+### Tests
+
+- The brute-force reference aligns graphemes rather than `char`s, and a sweep holds the search to
+  it over graphemes of several code points.
+- A sweep checks that a pattern's matches do not depend on the automaton's other patterns — the
+  property a shared search rests on — over the engine's configurations, and that a beam breaks it.
+- Consistency sweeps over non-ASCII text: spans are ranges of whole graphemes; the pre-filter and
+  the stream agree with the plain search; segments spell out the haystack; a case-insensitive
+  search is a search of the folded; length-changing case folds keep spans on the haystack; a limit
+  profile is per-pattern limits.
+
 ## [0.6.3] - 2026-12-13
 
 ### Performance

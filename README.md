@@ -28,7 +28,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = "0.6"
+fuzzy-aho-corasick = "0.7"
 ```
 
 Then in code:
@@ -43,8 +43,9 @@ Optional features:
 | --- | --- |
 | `diacritics` | `FuzzyAhoCorasickBuilder::fold_diacritics`: accent-insensitive matching for Latin, Greek and Cyrillic letters. Off by default; depends on `unicode-normalization`. |
 
-> **Upgrading?** 0.6.0 adds edit-limit profiles (several limit settings over one automaton) with two
-> small breaking changes; 0.5.0 unified the `search_*` methods into `search(hay, &SearchOptions)` and
+> **Upgrading?** 0.7.0 fixes how graphemes of several code points (a letter with a combining accent)
+> are matched, which changes results for text that has them; 0.6.0 adds edit-limit profiles (several
+> limit settings over one automaton) with two small breaking changes; 0.5.0 unified the `search_*` methods into `search(hay, &SearchOptions)` and
 > made searching fallible. See [`MIGRATING.md`](MIGRATING.md) for mechanical before/afters.
 
 ## Quick Start
