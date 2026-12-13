@@ -181,13 +181,32 @@ pub(crate) struct State {
     pub(crate) notes: Vec<String>,
 }
 
+/// Stands for a grapheme of several `char`s wherever a grapheme is represented by one `char` (an
+/// edge's [`Edge::first_char`], the search's text array). Such a grapheme is not its first `char`
+/// — `e` with a combining accent is not `e` — so it gets a `char` no single-`char` grapheme can
+/// be: this one is a noncharacter. Nothing may conclude from two of these being equal that the
+/// graphemes are; see [`grapheme_char`].
+pub(crate) const MULTI_CHAR: char = char::MAX;
+
+/// The `char` a grapheme is represented by: itself if it is a single one, else [`MULTI_CHAR`].
+#[inline]
+pub(crate) fn grapheme_char(grapheme: &str) -> char {
+    let mut chars = grapheme.chars();
+    match (chars.next(), chars.next()) {
+        (Some(only), None) => only,
+        (None, _) => '\0',
+        _ => MULTI_CHAR,
+    }
+}
+
 /// A single outgoing edge, materialised once after the trie is built. Duplicates the information
 /// in [`Node::transitions`] but in a flat, `Copy`, iteration-friendly layout: the substitution and
 /// deletion scans walk every edge of a node on the hot path, and this avoids re-decoding the
 /// grapheme's first `char` and chasing hash buckets on each visit.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edge {
-    /// First `char` of the edge's grapheme, precomputed for the similarity lookup.
+    /// The edge's grapheme as a `char` ([`grapheme_char`]: [`MULTI_CHAR`] if it has several),
+    /// precomputed for the similarity lookup.
     pub(crate) first_char: char,
     /// Target node index in the low 31 bits, with bit 31 set iff the edge's grapheme is a single
     /// ASCII byte (the former `grapheme_len == 1` fast-path marker: `first_char` then fully

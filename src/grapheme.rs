@@ -38,7 +38,8 @@ pub(crate) trait GraphemeStorage {
     fn gs_byte_offset(&self, idx: usize) -> usize;
     /// The (case-folded) grapheme text at position `idx`.
     fn gs_text(&self, idx: usize) -> &str;
-    /// First `char` of the (case-folded) grapheme at position `idx`.
+    /// The (case-folded) grapheme at position `idx` as a `char`: itself if it is a single one,
+    /// else [`MULTI_CHAR`](crate::structs::MULTI_CHAR).
     /// Used by the substitution scan to avoid the `&str → chars().next().unwrap_or()` chain.
     fn gs_first_char(&self, idx: usize) -> char;
     /// Find the automaton transition from `node` for the grapheme at position `idx`.
@@ -73,7 +74,7 @@ impl GraphemeStorage for Vec<(usize, Cow<'_, str>)> {
     }
     #[inline]
     fn gs_first_char(&self, idx: usize) -> char {
-        self[idx].1.chars().next().unwrap_or('\0')
+        crate::structs::grapheme_char(self[idx].1.as_ref())
     }
     #[inline]
     fn gs_find_transition(&self, node: &Node, idx: usize, _ch: char) -> Option<u32> {

@@ -469,7 +469,7 @@ impl FuzzyAhoCorasickBuilder {
             node.edges = node
                 .transitions
                 .iter()
-                .map(|(g, &next)| Edge::new(g.chars().next().unwrap_or('\0'), next, g.len() == 1))
+                .map(|(g, &next)| Edge::new(crate::structs::grapheme_char(g), next, g.len() == 1))
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
             // Precompute the ASCII edge-char bitmap the dead-end filter probes (see `Node::edge_bits`).

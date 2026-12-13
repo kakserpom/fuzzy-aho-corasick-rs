@@ -46,9 +46,11 @@
 //!
 //! See the [README](https://github.com/kakserpom/fuzzy-aho-corasick-rs) for a full guide.
 mod builder;
+/// Property tests against that reference.
+#[cfg(test)]
+mod consistency;
 mod error;
 mod grapheme;
-/// Property tests against that reference.
 #[cfg(test)]
 mod independence;
 mod matches;

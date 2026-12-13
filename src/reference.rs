@@ -156,18 +156,35 @@ pub(crate) fn reference_search(
             s.to_string()
         }
     };
-    let text: Vec<char> = fold(haystack).chars().collect();
-    let folded: Vec<Vec<char>> = patterns
-        .iter()
-        .map(|p| fold(p.text).chars().collect())
-        .collect();
+    // The unit of alignment is the grapheme, not the `char`: `e` followed by a combining accent
+    // is one symbol, different from a plain `e` and from the precomposed `é`. The DP below works
+    // on `char`s, so a grapheme of several is stood in for by a private-use `char` of its own —
+    // equal to itself alone, and unknown to the similarity table, so that substituting it for
+    // anything else costs a full substitution.
+    let mut interned: HashMap<String, char> = HashMap::new();
+    let mut symbols = |s: &str| -> Vec<char> {
+        s.graphemes(true)
+            .map(|g| {
+                let mut chars = g.chars();
+                if let (Some(only), None) = (chars.next(), chars.next()) {
+                    only
+                } else {
+                    let next = char::from_u32(0xE000 + interned.len() as u32)
+                        .expect("private-use range exhausted");
+                    *interned.entry(g.to_owned()).or_insert(next)
+                }
+            })
+            .collect()
+    };
+    let text: Vec<char> = symbols(&fold(haystack));
+    let folded: Vec<Vec<char>> = patterns.iter().map(|p| symbols(&fold(p.text))).collect();
 
     // Expand each configured rule into its two directed forms, exactly as the builder does: an empty
     // or self-equal rule is dropped, and the score becomes a penalty up front.
     let mut directed: Vec<RefMapping> = Vec::new();
     for (a, b, score) in cfg.mappings {
-        let ga: Vec<char> = fold(a).chars().collect();
-        let gb: Vec<char> = fold(b).chars().collect();
+        let ga: Vec<char> = symbols(&fold(a));
+        let gb: Vec<char> = symbols(&fold(b));
         if ga.is_empty() || gb.is_empty() || ga == gb {
             continue;
         }

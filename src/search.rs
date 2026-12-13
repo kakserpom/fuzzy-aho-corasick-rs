@@ -276,7 +276,15 @@ macro_rules! trace {
 /// engine.
 #[inline]
 fn similarity_of(similarity: &Similarity, a: char, b: char) -> f32 {
-    if a == b { 1.0 } else { similarity.get(a, b) }
+    // A grapheme of several `char`s is similar to nothing: the table is of `char`s, and two such
+    // graphemes that are equal take the exact transition, never a substitution.
+    if a == crate::structs::MULTI_CHAR || b == crate::structs::MULTI_CHAR {
+        0.0
+    } else if a == b {
+        1.0
+    } else {
+        similarity.get(a, b)
+    }
 }
 
 /// Where the exact scan's current position ends, in both units the scan needs: the grapheme index

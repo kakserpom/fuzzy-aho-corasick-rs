@@ -1621,3 +1621,126 @@ fn search_reports_the_right_spans_for_multi_byte_patterns() {
         }
     }
 }
+
+/// Graphemes of several `char`s — a letter with a combining accent, a flag — against the
+/// reference, on both sides and next to the plain letter and the precomposed form they begin
+/// with or resemble.
+///
+/// A grapheme is the unit of matching, so each of these is a symbol of its own: `e` + U+0301 is
+/// neither `e` nor `é`, and standing one in for another is a substitution like any other. Several
+/// shortcuts in the engine work on a grapheme's first `char`, which is the whole grapheme only
+/// when it has one; this sweep is what holds them to that.
+#[test]
+fn search_matches_reference_for_multi_char_graphemes() {
+    const ALPHABET: &[&str] = &[
+        "a", "e", "n", "é", "e\u{301}", "e\u{308}", "a\u{308}", "ä", "я", "日", "🇺🇸",
+    ];
+    const CASES: u32 = 1500;
+
+    let fx = Fixture::new();
+    let mut rng = Rng(0x6EA9_4E3E_0000_0001);
+    let mut compared = 0usize;
+    for case in 0..CASES {
+        let pick = |rng: &mut Rng, len: usize| -> String {
+            (0..len)
+                .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                .collect()
+        };
+        let n_patterns = 1 + rng.below(5);
+        let mut patterns: Vec<String> = Vec::new();
+        for _ in 0..n_patterns {
+            let len = 1 + rng.below(4);
+            let pattern = pick(&mut rng, len);
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+        }
+        let mut text = {
+            let len = 1 + rng.below(6);
+            pick(&mut rng, len)
+        };
+        text += patterns[rng.below(patterns.len())].as_str();
+        let tail = rng.below(4);
+        text += &pick(&mut rng, tail);
+        let threshold = [0.0f32, 0.4, 0.65][rng.below(3)];
+
+        // A total budget (0 is the exact scan) or per-type caps, engine-wide or per pattern.
+        let limits = if rng.below(3) == 0 {
+            FuzzyLimits::new()
+                .insertions(rng.below(3) as u8)
+                .deletions(rng.below(2) as u8)
+                .substitutions(rng.below(3) as u8)
+                .swaps(rng.below(2) as u8)
+        } else {
+            FuzzyLimits::new().edits(rng.below(4) as u8)
+        };
+        let per_pattern = rng.below(3) == 0;
+        // A mapping between two short grapheme sequences, a floor on substitutions, weights.
+        let mappings: Vec<(String, String, f32)> = if rng.below(3) == 0 {
+            let (a, b) = (1 + rng.below(2), 1 + rng.below(2));
+            vec![(
+                pick(&mut rng, a),
+                pick(&mut rng, b),
+                [1.0f32, 0.6][rng.below(2)],
+            )]
+        } else {
+            Vec::new()
+        };
+        let min_symbol_similarity = [0.0f32, 0.6][rng.below(2)];
+        let weights: Vec<f32> = patterns
+            .iter()
+            .map(|_| [1.0f32, 1.0, 0.8, 1.25][rng.below(4)])
+            .collect();
+        let mut builder = FuzzyAhoCorasickBuilder::new()
+            .similarity(fx.similarity)
+            .min_symbol_similarity(min_symbol_similarity)
+            .penalties(fx.penalties.clone());
+        for (a, b, score) in &mappings {
+            builder = builder.mapping_scored(a.as_str(), b.as_str(), *score);
+        }
+        let weighted = |i: usize, p: &String| Pattern::from(p.as_str()).weight(weights[i]);
+        let engine = if per_pattern {
+            builder.build(
+                patterns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| weighted(i, p).fuzzy(limits.clone())),
+            )
+        } else {
+            builder
+                .fuzzy(limits.clone())
+                .build(patterns.iter().enumerate().map(|(i, p)| weighted(i, p)))
+        };
+        let refs: Vec<RefPattern<'_>> = patterns
+            .iter()
+            .zip(&weights)
+            .map(|(p, &weight)| RefPattern {
+                text: p.as_str(),
+                weight,
+                limits: per_pattern.then(|| to_ref(&limits)),
+            })
+            .collect();
+        let config = RefConfig {
+            pen: fx.ref_pen,
+            min_symbol_similarity,
+            limits: if per_pattern {
+                RefLimits::default()
+            } else {
+                to_ref(&limits)
+            },
+            mappings: &mappings,
+            threshold,
+            case_insensitive: false,
+        };
+        let expected = reference_search(&text, &refs, &fx.sim_map, config);
+        let got = engine_matches(&engine, &text, threshold);
+        compared += expected.len();
+        assert_eq!(
+            got, expected,
+            "case {case}: patterns={patterns:?} text={text:?} limits={limits:?} \
+             per_pattern={per_pattern} threshold={threshold} mappings={mappings:?} \
+             min_symbol_similarity={min_symbol_similarity} weights={weights:?}"
+        );
+    }
+    assert!(compared > 1000, "only {compared} matches compared");
+}
