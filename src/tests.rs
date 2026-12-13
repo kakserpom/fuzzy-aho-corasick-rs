@@ -2438,3 +2438,59 @@ fn profile_matches_dedicated_automaton() {
 fn node_is_96_bytes() {
     assert_eq!(std::mem::size_of::<crate::structs::Node>(), 96);
 }
+
+/// A pattern grapheme of several `char`s (`a` + a combining accent) is not the plain `a` it begins
+/// with: it must neither be taken for the exact transition on `a` nor change what the automaton's
+/// other patterns match.
+#[test]
+fn multi_char_grapheme_edge_is_not_its_first_char() {
+    let limits = |len: usize| FuzzyLimits::new().edits(len.div_ceil(3).max(3) as u8);
+    let search = |patterns: &[&str], haystack: &str| {
+        let engine = FuzzyAhoCorasickBuilder::new().case_insensitive(true).build(
+            patterns
+                .iter()
+                .map(|p| Pattern::from(*p).fuzzy(limits(p.chars().count()))),
+        );
+        let found = engine
+            .search(haystack, &SearchOptions::new().threshold(0.65))
+            .unwrap();
+        let mut found: Vec<_> = found
+            .iter()
+            .map(|m| {
+                (
+                    m.pattern.pattern.clone(),
+                    m.start,
+                    m.end,
+                    m.similarity.to_bits(),
+                    [m.insertions, m.deletions, m.substitutions, m.swaps],
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let alone = search(&["NIKOLAOU"], "BRKIU Nikola");
+    assert_ne!(alone, []);
+    for accented_first in [true, false] {
+        let patterns: &[&str] = if accented_first {
+            &["NIKOLA\u{301}I", "NIKOLAOU"]
+        } else {
+            &["NIKOLAOU", "NIKOLA\u{301}I"]
+        };
+        let mut with_neighbour = search(patterns, "BRKIU Nikola");
+        with_neighbour.retain(|m| m.0 == "NIKOLAOU");
+        assert_eq!(
+            with_neighbour, alone,
+            "accented pattern first: {accented_first}"
+        );
+    }
+    // The same on the text side: a decomposed accented letter is not an exact match of the plain
+    // one, whichever way round.
+    for (pattern, haystack) in [("ex", "e\u{301}x"), ("e\u{301}x", "ex")] {
+        let found = search(&[pattern], haystack);
+        assert!(
+            found.iter().all(|m| m.4 != [0, 0, 0, 0]),
+            "{pattern:?} in {haystack:?}: {found:?}"
+        );
+    }
+}

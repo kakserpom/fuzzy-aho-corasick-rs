@@ -1151,6 +1151,10 @@ impl FuzzyAhoCorasick {
         let trie = &self.nodes;
         let pen = &self.penalties;
         let similarity = self.similarity;
+        // Whether an edge may be looked up by the first `char` of a text grapheme: only when that
+        // `char` is the whole grapheme, on both sides. Otherwise the grapheme is looked up whole —
+        // `a` with a combining accent is not the `a` it begins with.
+        let char_edges = !MAPPINGS && G::SINGLE_BYTE && self.single_char_edges;
 
         // 2-gram window skip for 1-edit search: precompute bitmaps of root edge chars
         // (first chars) and root children's edge chars (second chars). A window can only
@@ -1487,12 +1491,12 @@ impl FuzzyAhoCorasick {
 
                     // Exact transition: for ASCII storage, `gs_find_transition` goes straight
                     // to the char-based edge scan, skipping `&str` creation and byte-length check.
-                    // When MAPPINGS is false, all edges have grapheme_len == 1, so we can skip
-                    // the grapheme_len check entirely for a tighter inner loop.
-                    let exact_next = if MAPPINGS {
-                        graphemes.gs_find_transition(node_ref, j as usize, current_ch)
-                    } else {
+                    // When every edge and every text grapheme is a single `char`, the first `char`
+                    // identifies the edge, so the scan can skip the single-byte check too.
+                    let exact_next = if char_edges {
                         node_ref.find_transition_char_no_mappings(current_ch)
+                    } else {
+                        graphemes.gs_find_transition(node_ref, j as usize, current_ch)
                     };
                     if let Some(next_node) = exact_next {
                         trace!(
@@ -1716,7 +1720,13 @@ impl FuzzyAhoCorasick {
                             Some(ch) => ch,
                             None => text_chars[(j + 1) as usize],
                         };
-                        if let Some(node2) = if MAPPINGS {
+                        if let Some(node2) = if char_edges {
+                            node_ref
+                                .find_transition_char_no_mappings(next_ch)
+                                .and_then(|x| {
+                                    trie[x as usize].find_transition_char_no_mappings(current_ch)
+                                })
+                        } else {
                             graphemes
                                 .gs_find_transition(node_ref, (j + 1) as usize, next_ch)
                                 .and_then(|x| {
@@ -1725,12 +1735,6 @@ impl FuzzyAhoCorasick {
                                         j as usize,
                                         current_ch,
                                     )
-                                })
-                        } else {
-                            node_ref
-                                .find_transition_char_no_mappings(next_ch)
-                                .and_then(|x| {
-                                    trie[x as usize].find_transition_char_no_mappings(current_ch)
                                 })
                         } && (MAX_EDITS_FAST != 255
                             || profile.within_limits_swap_ahead(

@@ -31,6 +31,8 @@ fn ascii_byte_to_str(b: u8) -> &'static str {
 /// The trait is sealed to the two internal implementors so the compiler can devirtualise every
 /// call.
 pub(crate) trait GraphemeStorage {
+    /// Whether every grapheme of the text is a single ASCII byte.
+    const SINGLE_BYTE: bool;
     fn gs_len(&self) -> usize;
     /// Byte offset of the `idx`-th grapheme within the haystack.
     fn gs_byte_offset(&self, idx: usize) -> usize;
@@ -56,6 +58,7 @@ pub(crate) trait GraphemeStorage {
 }
 
 impl GraphemeStorage for Vec<(usize, Cow<'_, str>)> {
+    const SINGLE_BYTE: bool = false;
     #[inline]
     fn gs_len(&self) -> usize {
         self.len()
@@ -275,6 +278,7 @@ impl<'a> AsciiGraphemes<'a> {
 }
 
 impl GraphemeStorage for AsciiGraphemes<'_> {
+    const SINGLE_BYTE: bool = true;
     #[inline]
     fn gs_len(&self) -> usize {
         self.bytes.len()

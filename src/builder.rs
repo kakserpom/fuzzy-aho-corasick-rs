@@ -616,7 +616,13 @@ impl FuzzyAhoCorasickBuilder {
         let mut patterns = patterns;
         patterns.shrink_to_fit();
         let edge_skip = EdgeSkip::new(nodes[0].edge_bits);
+        let single_char_edges = nodes.iter().all(|node| {
+            node.transitions
+                .iter()
+                .all(|(grapheme, _)| grapheme.chars().nth(1).is_none())
+        });
         FuzzyAhoCorasick {
+            single_char_edges,
             nodes,
             patterns,
             similarity,

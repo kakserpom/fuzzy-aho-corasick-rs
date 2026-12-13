@@ -741,9 +741,9 @@ impl Node {
         None
     }
 
-    /// Like `find_transition_char` but skips the single-byte check. Only correct when the caller
-    /// guarantees no multi-char mapping edges exist (i.e., `MAPPINGS == false`), in which case
-    /// every edge is a single ASCII byte.
+    /// Like `find_transition_char` but skips the single-byte check. Only correct when every edge
+    /// of the automaton is a single `char` ([`FuzzyAhoCorasick::single_char_edges`]) and `ch` is
+    /// the whole text grapheme: an edge is then identified by its first `char`.
     #[inline]
     pub(crate) fn find_transition_char_no_mappings(&self, ch: char) -> Option<u32> {
         if self.has_no_edge_for(ch) {
@@ -855,6 +855,10 @@ pub struct FuzzyAhoCorasick {
     /// score — the paper's "weakest link" bound, so one wildly-dissimilar character can't be hidden
     /// by an otherwise-good long match. Exact matches and explicit mappings are unaffected.
     pub(crate) min_symbol_similarity: f32,
+    /// Whether every edge's grapheme is a single `char`, so that an edge is identified by its first
+    /// `char` alone. False as soon as a pattern has a grapheme of several: `a` followed by a
+    /// combining accent is one grapheme whose first `char` is the `a` of a plain `a` edge.
+    pub(crate) single_char_edges: bool,
 }
 
 #[allow(clippy::missing_fields_in_debug)]
