@@ -26,6 +26,7 @@ pub struct FuzzyAhoCorasickBuilder {
     limits: Option<FuzzyLimits>,
     penalties: FuzzyPenalties,
     case_insensitive: bool,
+    fold_diacritics: bool,
     beam_width: Option<usize>,
     auto_beam: Option<(usize, usize)>,
     /// Multi-character mapping rules `(seq_a, seq_b, score)`, applied bidirectionally.
@@ -56,6 +57,7 @@ impl FuzzyAhoCorasickBuilder {
             limits: None,
             penalties: FuzzyPenalties::default(),
             case_insensitive: false,
+            fold_diacritics: false,
             beam_width: None,
             auto_beam: None,
             mappings: Vec::new(),
@@ -191,6 +193,39 @@ impl FuzzyAhoCorasickBuilder {
         self
     }
 
+    /// Match a letter and its accented variants as the same letter: `e`, `é`, `ë` and `e` with a
+    /// combining accent all match each other exactly — at no penalty and without spending an
+    /// edit, like upper and lower case under [`case_insensitive`](Self::case_insensitive).
+    ///
+    /// Patterns and haystacks are folded alike: a Latin, Greek or Cyrillic letter is decomposed
+    /// and its combining marks dropped, whether it came precomposed (`é`) or not (`e` + U+0301).
+    /// Spans are still reported on the haystack as given.
+    ///
+    /// What this does not fold: a letter with no canonical decomposition (`ø`, `ł`, `ß`, `æ`) —
+    /// give those a [`mapping`](Self::mapping) or a similarity; and other scripts, where a
+    /// combining mark is part of how a syllable is written rather than an accent on a letter.
+    /// It does fold letters that an alphabet counts as separate but Unicode composes from a base
+    /// and a mark: `ñ` matches `n`, `ё` matches `е` and `й` matches `и`.
+    ///
+    /// ```
+    /// use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, SearchOptions};
+    /// let engine = FuzzyAhoCorasickBuilder::new()
+    ///     .fold_diacritics(true)
+    ///     .build(["José", "Zoë"]);
+    /// // No edits are allowed, yet every spelling of the accent matches.
+    /// let found = engine
+    ///     .search("Jose, Jose\u{301} and Zoe", &SearchOptions::new())
+    ///     .unwrap();
+    /// let texts: Vec<&str> = found.iter().map(|m| m.text).collect();
+    /// assert_eq!(texts.len(), 3);
+    /// assert!(found.iter().all(|m| m.edits == 0 && m.similarity == 1.0));
+    /// ```
+    #[must_use]
+    pub fn fold_diacritics(mut self, value: bool) -> Self {
+        self.fold_diacritics = value;
+        self
+    }
+
     /// Set beam width for search. Limits the number of active states to the
     /// top-K candidates with lowest penalties. This trades some accuracy for
     /// significant speed improvements when using high edit limits.
@@ -304,6 +339,10 @@ impl FuzzyAhoCorasickBuilder {
     {
         let patterns: Vec<Pattern> = inputs.into_iter().map(Into::into).collect();
         let similarity: &'static Similarity = self.similarity.unwrap_or(&DEFAULT_SIMILARITY);
+        let folding = crate::grapheme::Folding {
+            case: self.case_insensitive,
+            diacritics: self.fold_diacritics,
+        };
 
         let mut nodes = vec![Node::new(
             #[cfg(debug_assertions)]
@@ -318,15 +357,10 @@ impl FuzzyAhoCorasickBuilder {
 
         for (i, pattern) in patterns.iter().enumerate() {
             let mut current: usize = 0;
-            let word_iter: Vec<String> = if self.case_insensitive {
+            let word_iter: Vec<String> =
                 UnicodeSegmentation::graphemes(pattern.pattern.as_str(), true)
-                    .map(str::to_lowercase)
-                    .collect()
-            } else {
-                UnicodeSegmentation::graphemes(pattern.pattern.as_str(), true)
-                    .map(str::to_string)
-                    .collect()
-            };
+                    .map(|g| folding.fold(g).into_owned())
+                    .collect();
 
             let mut path = Vec::with_capacity(word_iter.len());
             for (j, grapheme) in word_iter.iter().enumerate() {
@@ -555,13 +589,7 @@ impl FuzzyAhoCorasickBuilder {
         if !self.mappings.is_empty() {
             let fold = |s: &str| -> Vec<String> {
                 UnicodeSegmentation::graphemes(s, true)
-                    .map(|g| {
-                        if self.case_insensitive {
-                            g.to_lowercase()
-                        } else {
-                            g.to_string()
-                        }
-                    })
+                    .map(|g| folding.fold(g).into_owned())
                     .collect()
             };
             let mut directed: Vec<(Vec<String>, Vec<String>, f32)> = Vec::new();
@@ -633,6 +661,7 @@ impl FuzzyAhoCorasickBuilder {
             similarity,
             penalties: self.penalties,
             case_insensitive: self.case_insensitive,
+            fold_diacritics: self.fold_diacritics,
             profiles: profiles.into_boxed_slice(),
             edge_skip,
             has_suffix_patterns,

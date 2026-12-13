@@ -830,6 +830,8 @@ pub(crate) struct LimitProfile {
 /// [`SearchOptions`](crate::SearchOptions); see [`search`](crate::FuzzyAhoCorasick::search) and the
 /// segmentation / replace / streaming helpers.
 #[derive(Clone)]
+// Independent settings, each a plain on/off.
+#[allow(clippy::struct_excessive_bools)]
 pub struct FuzzyAhoCorasick {
     /// Nodes
     pub(crate) nodes: Vec<Node>,
@@ -841,6 +843,9 @@ pub struct FuzzyAhoCorasick {
     pub(crate) penalties: FuzzyPenalties,
     /// Case insensitivity
     pub(crate) case_insensitive: bool,
+    /// Whether diacritics are folded: see
+    /// [`FuzzyAhoCorasickBuilder::fold_diacritics`](crate::FuzzyAhoCorasickBuilder::fold_diacritics).
+    pub(crate) fold_diacritics: bool,
     /// The edit-limit profiles a search can run under, indexed by [`ProfileId`]. Entry `0` is
     /// [`ProfileId::DEFAULT`]: the builder's [`fuzzy`](crate::FuzzyAhoCorasickBuilder::fuzzy) limits
     /// plus each pattern's own [`Pattern::limits`]. Further entries come from
@@ -880,6 +885,17 @@ pub struct FuzzyAhoCorasick {
     pub(crate) single_char_edges: bool,
 }
 
+impl FuzzyAhoCorasick {
+    /// How this automaton folds a grapheme, of a pattern or of a haystack.
+    #[inline]
+    pub(crate) fn folding(&self) -> crate::grapheme::Folding {
+        crate::grapheme::Folding {
+            case: self.case_insensitive,
+            diacritics: self.fold_diacritics,
+        }
+    }
+}
+
 #[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for FuzzyAhoCorasick {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -889,6 +905,9 @@ impl fmt::Debug for FuzzyAhoCorasick {
         }
         if self.profiles.len() > 1 {
             s = s.field("profiles", &self.profiles.len());
+        }
+        if self.fold_diacritics {
+            s = s.field("fold_diacritics", &self.fold_diacritics);
         }
         if self.case_insensitive {
             s = s.field("case_insensitive", &self.case_insensitive);

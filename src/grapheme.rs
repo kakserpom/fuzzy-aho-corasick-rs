@@ -515,3 +515,78 @@ mod boundary_tests {
         }
     }
 }
+
+/// How a grapheme is folded before patterns and haystacks are compared. Both sides get the same
+/// folding — a pattern's graphemes when the trie is built, a haystack's when it is searched — so
+/// graphemes that fold alike take the exact transition: no penalty and no edit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Folding {
+    /// Lower-case (see `FuzzyAhoCorasickBuilder::case_insensitive`).
+    pub(crate) case: bool,
+    /// Drop combining marks (see `FuzzyAhoCorasickBuilder::fold_diacritics`).
+    pub(crate) diacritics: bool,
+}
+
+impl Folding {
+    /// `grapheme` folded; borrowed when folding leaves it as it is, which is the usual case.
+    #[inline]
+    pub(crate) fn fold(self, grapheme: &str) -> Cow<'_, str> {
+        if grapheme.is_ascii() {
+            // ASCII has no diacritics, and lower-cases to itself unless it has an upper-case byte.
+            return if self.case && grapheme.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(grapheme.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(grapheme)
+            };
+        }
+        let cased = if self.case {
+            Cow::Owned(grapheme.to_lowercase())
+        } else {
+            Cow::Borrowed(grapheme)
+        };
+        if !self.diacritics {
+            return cased;
+        }
+        match strip_diacritics(&cased) {
+            Some(stripped) => Cow::Owned(stripped),
+            None => cased,
+        }
+    }
+}
+
+/// Whether diacritics are folded on `base`: a letter of the Latin, Greek or Cyrillic script.
+/// Elsewhere combining marks are not accents on a letter but part of how the script writes a
+/// syllable (an Indic vowel sign, a Hangul jamo), and dropping them would change the word.
+fn folds_diacritics(base: char) -> bool {
+    matches!(base,
+        'A'..='Z' | 'a'..='z'
+        | '\u{00C0}'..='\u{024F}' // Latin-1 letters, Latin Extended-A and -B
+        | '\u{1E00}'..='\u{1EFF}' // Latin Extended Additional
+        | '\u{2C60}'..='\u{2C7F}' | '\u{A720}'..='\u{A7FF}' // Latin Extended-C and -D
+        | '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' // Greek
+        | '\u{0400}'..='\u{052F}' | '\u{1C80}'..='\u{1C8F}' // Cyrillic
+        | '\u{2DE0}'..='\u{2DFF}' | '\u{A640}'..='\u{A69F}'
+    ) && base.is_alphabetic()
+}
+
+/// `grapheme` without its combining marks, if it is a Latin, Greek or Cyrillic letter carrying
+/// any — precomposed (`é`) or not (`e` + U+0301); `None` if there is nothing to drop.
+///
+/// The grapheme is decomposed canonically, its marks dropped, and the rest composed again, so a
+/// letter that does not decompose (`ø`, `ł`, `ß`) stays as it is.
+fn strip_diacritics(grapheme: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+    let mut decomposed = grapheme.nfd();
+    let base = decomposed.next()?;
+    if !folds_diacritics(base) || !decomposed.any(is_combining_mark) {
+        return None;
+    }
+    Some(
+        grapheme
+            .nfd()
+            .filter(|c| !is_combining_mark(*c))
+            .nfc()
+            .collect(),
+    )
+}

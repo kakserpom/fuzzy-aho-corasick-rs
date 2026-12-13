@@ -42,6 +42,7 @@ struct Case {
     limits: FuzzyLimits,
     threshold: f32,
     insensitive: bool,
+    diacritics: bool,
     mapping: Option<(String, String)>,
 }
 
@@ -83,6 +84,7 @@ impl Case {
             limits,
             threshold: [0.3f32, 0.5, 0.7, 0.9][rng.below(4)],
             insensitive: rng.below(2) == 0,
+            diacritics: rng.below(2) == 0,
             mapping: (rng.below(4) == 0).then(|| {
                 let (a, b) = (1 + rng.below(2), 1 + rng.below(2));
                 (pick(rng, a), pick(rng, b))
@@ -93,6 +95,7 @@ impl Case {
     fn engine(&self) -> FuzzyAhoCorasick {
         let mut builder = FuzzyAhoCorasickBuilder::new()
             .case_insensitive(self.insensitive)
+            .fold_diacritics(self.diacritics)
             .fuzzy(self.limits.clone());
         if let Some((a, b)) = &self.mapping {
             builder = builder.mapping_scored(a.as_str(), b.as_str(), 0.7);
@@ -102,8 +105,15 @@ impl Case {
 
     fn describe(&self) -> String {
         format!(
-            "patterns={:?} text={:?} limits={:?} threshold={} case_insensitive={} mapping={:?}",
-            self.patterns, self.text, self.limits, self.threshold, self.insensitive, self.mapping
+            "patterns={:?} text={:?} limits={:?} threshold={} case_insensitive={} \
+             fold_diacritics={} mapping={:?}",
+            self.patterns,
+            self.text,
+            self.limits,
+            self.threshold,
+            self.insensitive,
+            self.diacritics,
+            self.mapping
         )
     }
 }
@@ -261,6 +271,7 @@ fn case_insensitive_search_is_search_of_the_folded() {
             limits: c.limits.clone(),
             threshold: c.threshold,
             insensitive: false,
+            diacritics: c.diacritics,
             mapping: c
                 .mapping
                 .as_ref()
@@ -408,7 +419,9 @@ fn a_profile_is_per_pattern_limits() {
     for case in 0..CASES {
         let c = Case::random(&mut rng);
         let configure = || {
-            let mut builder = FuzzyAhoCorasickBuilder::new().case_insensitive(c.insensitive);
+            let mut builder = FuzzyAhoCorasickBuilder::new()
+                .case_insensitive(c.insensitive)
+                .fold_diacritics(c.diacritics);
             if let Some((a, b)) = &c.mapping {
                 builder = builder.mapping_scored(a.as_str(), b.as_str(), 0.7);
             }
@@ -445,6 +458,177 @@ fn a_profile_is_per_pattern_limits() {
             "case {case}: default profile. {}",
             c.describe()
         );
+    }
+    assert!(compared > 2000, "only {compared} matches compared");
+}
+
+/// What folding diacritics does to a grapheme, and what it leaves alone.
+#[test]
+fn diacritics_fold_to_the_base_letter() {
+    let fold = |g: &str| {
+        crate::grapheme::Folding {
+            case: false,
+            diacritics: true,
+        }
+        .fold(g)
+        .into_owned()
+    };
+    for (grapheme, folded) in [
+        // Precomposed and decomposed alike, one mark or several.
+        ("é", "e"),
+        ("e\u{301}", "e"),
+        ("ë", "e"),
+        ("ę", "e"),
+        ("ệ", "e"),
+        ("e\u{323}\u{302}", "e"),
+        ("É", "E"),
+        ("ñ", "n"),
+        ("ç", "c"),
+        ("Å", "A"),
+        // Greek and Cyrillic.
+        ("ά", "α"),
+        ("ё", "е"),
+        ("й", "и"),
+        ("ї", "і"),
+        // Nothing to fold.
+        ("e", "e"),
+        ("я", "я"),
+        ("日", "日"),
+        // Letters that are not a base and a mark.
+        ("ø", "ø"),
+        ("ł", "ł"),
+        ("ß", "ß"),
+        ("æ", "æ"),
+        ("ﬁ", "ﬁ"),
+        // Other scripts, where a mark is part of the syllable: Devanagari, Hangul, Arabic.
+        ("कि", "कि"),
+        ("한", "한"),
+        ("بَ", "بَ"),
+        ("🇺🇸", "🇺🇸"),
+    ] {
+        assert_eq!(fold(grapheme), folded, "{grapheme:?}");
+    }
+    // Off, nothing changes.
+    assert_eq!(crate::grapheme::Folding::default().fold("é"), "é");
+}
+
+/// With diacritics folded, every spelling of a letter's accents matches every other exactly: no
+/// edit, full similarity, and a span on the haystack as given — however many bytes each spelling
+/// takes.
+#[test]
+fn accent_variants_match_exactly() {
+    const VARIANTS: &[&[&str]] = &[
+        &[
+            "e", "é", "e\u{301}", "ë", "e\u{308}", "ê", "ę", "E", "É", "E\u{301}",
+        ],
+        &["a", "ä", "a\u{308}", "á", "å", "A", "Ä"],
+        &["n", "ñ", "n\u{303}", "N", "Ñ"],
+        &["о", "о\u{301}", "О"],
+        &["е", "ё", "е\u{308}", "Ё"],
+        &["x", "X"],
+    ];
+    let mut rng = Rng(0xC0A5_1517_0000_0008);
+    for case in 0..CASES {
+        // A word as a sequence of letters, spelled twice with independently chosen variants.
+        let letters: Vec<usize> = (0..=rng.below(5))
+            .map(|_| rng.below(VARIANTS.len()))
+            .collect();
+        let spell = |rng: &mut Rng| -> String {
+            letters
+                .iter()
+                .map(|&l| VARIANTS[l][rng.below(VARIANTS[l].len())])
+                .collect()
+        };
+        let pattern = spell(&mut rng);
+        let occurrence = spell(&mut rng);
+        let lead = ["", "日 ", "x\u{301}я ", "é"][rng.below(4)];
+        let text = format!("{lead}{occurrence}日");
+        // No edits at all: only folding can make the two spellings meet.
+        let engine = FuzzyAhoCorasickBuilder::new()
+            .case_insensitive(true)
+            .fold_diacritics(true)
+            .build([pattern.as_str()]);
+        let found = engine.search(&text, &SearchOptions::new()).unwrap();
+        assert!(
+            found.iter().any(|m| m.start == lead.len()
+                && m.text == occurrence
+                && m.edits == 0
+                && m.similarity.to_bits() == 1.0f32.to_bits()),
+            "case {case}: {pattern:?} in {text:?}: {:?}",
+            canonical(&found, true)
+        );
+        // And without folding they do not, unless they happen to be spelled alike.
+        let strict = FuzzyAhoCorasickBuilder::new().build([pattern.as_str()]);
+        let found = strict.search(&text, &SearchOptions::new()).unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .any(|m| m.start == lead.len() && m.text == occurrence),
+            pattern == occurrence,
+            "case {case}: {pattern:?} in {text:?}"
+        );
+    }
+}
+
+/// Folding diacritics in the engine is searching the folded text for the folded patterns: the
+/// same matches over the same graphemes (byte offsets differ, the folded text being shorter).
+#[test]
+fn folding_diacritics_is_search_of_the_folded() {
+    let mut rng = Rng(0xC0A5_1517_0000_0009);
+    let mut compared = 0usize;
+    for case in 0..CASES {
+        let mut c = Case::random(&mut rng);
+        c.diacritics = true;
+        let folding = crate::grapheme::Folding {
+            case: false,
+            diacritics: true,
+        };
+        let fold = |s: &str| -> String { s.graphemes(true).map(|g| folding.fold(g)).collect() };
+        let folded = Case {
+            patterns: c.patterns.iter().map(|p| fold(p)).collect(),
+            text: fold(&c.text),
+            limits: c.limits.clone(),
+            threshold: c.threshold,
+            insensitive: c.insensitive,
+            diacritics: false,
+            mapping: c.mapping.as_ref().map(|(a, b)| (fold(a), fold(b))),
+        };
+        // Two patterns may fold to one; the engine keeps both, so the folded case must too.
+        let in_graphemes = |case: &Case| {
+            let engine = case.engine();
+            let offsets: Vec<usize> = case
+                .text
+                .grapheme_indices(true)
+                .map(|(at, _)| at)
+                .chain([case.text.len()])
+                .collect();
+            let at = |byte: usize| {
+                offsets
+                    .iter()
+                    .position(|&o| o == byte)
+                    .expect("on a grapheme")
+            };
+            let found = engine
+                .search(&case.text, &SearchOptions::new().threshold(case.threshold))
+                .unwrap();
+            let mut out: Vec<_> = found
+                .iter()
+                .map(|m| {
+                    (
+                        at(m.start),
+                        at(m.end),
+                        m.pattern_index,
+                        m.similarity.to_bits(),
+                        m.edits,
+                    )
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        };
+        let got = in_graphemes(&c);
+        compared += got.len();
+        assert_eq!(got, in_graphemes(&folded), "case {case}: {}", c.describe());
     }
     assert!(compared > 2000, "only {compared} matches compared");
 }

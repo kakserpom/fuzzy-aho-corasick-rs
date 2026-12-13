@@ -22,6 +22,8 @@ exclude = [
 ]
 [dependencies]
 unicode-segmentation = "1.13"
+# Canonical decomposition, for folding diacritics.
+unicode-normalization = "0.1"
 # SIMD byte-set search, used to skip runs of haystack that cannot start a match.
 memchr = "2.7"
 [dev-dependencies]

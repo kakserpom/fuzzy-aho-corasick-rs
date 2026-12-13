@@ -103,7 +103,7 @@ struct BitapFilter {
     /// ASCII byte is its own grapheme, so this reproduces the grapheme path exactly without
     /// segmenting or hashing.
     ascii_id: [u8; 128],
-    case_insensitive: bool,
+    folding: crate::grapheme::Folding,
     patterns: Vec<BitapPattern>,
     /// `max(1/p_ins, 1/p_del, 1/p_sub_min, 2/p_swap)` — Levenshtein ops per unit of penalty budget.
     edit_cost_mult: f32,
@@ -220,7 +220,7 @@ impl BitapFilter {
         let mut symbol_ids: FxHashMap<String, u32> = FxHashMap::default();
         let mut patterns = Vec::with_capacity(engine.patterns.len());
         for pat in &engine.patterns {
-            let graphemes: Vec<String> = fold_graphemes(&pat.pattern, engine.case_insensitive);
+            let graphemes: Vec<String> = fold_graphemes(&pat.pattern, engine.folding());
             let m = graphemes.len();
             if m == 0 || m > MAX_PATTERN_GRAPHEMES {
                 return None;
@@ -257,12 +257,8 @@ impl BitapFilter {
         let mut ascii_id = [0u8; 128];
         for (b, slot) in ascii_id.iter_mut().enumerate() {
             let ch = b as u8 as char;
-            let folded = if engine.case_insensitive {
-                ch.to_lowercase().collect::<String>()
-            } else {
-                ch.to_string()
-            };
-            if let Some(&id) = symbol_ids.get(&folded) {
+            let ch = ch.to_string();
+            if let Some(&id) = symbol_ids.get(engine.folding().fold(&ch).as_ref()) {
                 *slot = id as u8; // <= MAX_ALPHABET, checked above
             }
         }
@@ -277,7 +273,7 @@ impl BitapFilter {
         Some(Self {
             symbol_ids,
             ascii_id,
-            case_insensitive: engine.case_insensitive,
+            folding: engine.folding(),
             patterns,
             edit_cost_mult,
         })
@@ -302,16 +298,8 @@ impl BitapFilter {
         let mut offsets = Vec::new();
         for (byte, g) in haystack.grapheme_indices(true) {
             offsets.push(byte);
-            let id = if self.case_insensitive {
-                // Match the engine's per-grapheme lowercasing (borrow when it's a no-op).
-                if g.is_ascii() && !g.bytes().any(|b| b.is_ascii_uppercase()) {
-                    self.symbol_ids.get(g).copied()
-                } else {
-                    self.symbol_ids.get(g.to_lowercase().as_str()).copied()
-                }
-            } else {
-                self.symbol_ids.get(g).copied()
-            };
+            // The engine's own per-grapheme folding (a borrow when it is a no-op).
+            let id = self.symbol_ids.get(self.folding.fold(g).as_ref()).copied();
             // ids are <= MAX_ALPHABET (255) by construction, so this fits u8.
             ids.push(id.unwrap_or(0) as u8);
         }
@@ -432,12 +420,10 @@ impl BitapFilter {
 
 /// Case-fold (when requested) and split a string into its grapheme "symbols", matching the builder's
 /// trie construction so pattern symbols line up with folded haystack graphemes.
-fn fold_graphemes(s: &str, case_insensitive: bool) -> Vec<String> {
-    if case_insensitive {
-        s.graphemes(true).map(str::to_lowercase).collect()
-    } else {
-        s.graphemes(true).map(str::to_string).collect()
-    }
+fn fold_graphemes(s: &str, folding: crate::grapheme::Folding) -> Vec<String> {
+    s.graphemes(true)
+        .map(|g| folding.fold(g).into_owned())
+        .collect()
 }
 
 /// Upper bound on the Levenshtein distance a match can have under `lim`, or `None` if unbounded.

@@ -1038,23 +1038,14 @@ impl FuzzyAhoCorasick {
 
     /// Build the `Vec<(usize, Cow<str>)>` grapheme list for non-ASCII haystacks.
     fn build_unicode_graphemes<'a>(&'a self, haystack: &'a str) -> Vec<(usize, Cow<'a, str>)> {
-        let mut vec = Vec::new();
-        vec.extend(haystack.grapheme_indices(true).map(|(byte, g)| {
-            // Only allocate a lowercased copy when the grapheme could actually change. For
-            // an all-ASCII grapheme with no uppercase byte (spaces, digits, punctuation, and
-            // already-lowercase letters — the bulk of typical text) `to_lowercase()` is a
-            // no-op, so borrow instead. Non-ASCII graphemes may still lowercase, so those
-            // go the owned path.
-            let needs_lowercasing = self.case_insensitive
-                && (!g.is_ascii() || g.bytes().any(|b| b.is_ascii_uppercase()));
-            let text = if needs_lowercasing {
-                Cow::Owned(g.to_lowercase())
-            } else {
-                Cow::Borrowed(g)
-            };
-            (byte, text)
-        }));
-        vec
+        let folding = self.folding();
+        // A folded copy is allocated only for a grapheme that folding changes; spaces, digits,
+        // punctuation and already-lowercase ASCII letters — the bulk of typical text — are
+        // borrowed.
+        haystack
+            .grapheme_indices(true)
+            .map(|(byte, g)| (byte, folding.fold(g)))
+            .collect()
     }
 
     fn search_unsorted_impl<
