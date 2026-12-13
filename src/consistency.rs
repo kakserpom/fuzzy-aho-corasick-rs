@@ -84,7 +84,8 @@ impl Case {
             limits,
             threshold: [0.3f32, 0.5, 0.7, 0.9][rng.below(4)],
             insensitive: rng.below(2) == 0,
-            diacritics: rng.below(2) == 0,
+            // Drawn either way, so that the cases are the same with and without the feature.
+            diacritics: rng.below(2) == 0 && cfg!(feature = "diacritics"),
             mapping: (rng.below(4) == 0).then(|| {
                 let (a, b) = (1 + rng.below(2), 1 + rng.below(2));
                 (pick(rng, a), pick(rng, b))
@@ -95,8 +96,11 @@ impl Case {
     fn engine(&self) -> FuzzyAhoCorasick {
         let mut builder = FuzzyAhoCorasickBuilder::new()
             .case_insensitive(self.insensitive)
-            .fold_diacritics(self.diacritics)
             .fuzzy(self.limits.clone());
+        #[cfg(feature = "diacritics")]
+        {
+            builder = builder.fold_diacritics(self.diacritics);
+        }
         if let Some((a, b)) = &self.mapping {
             builder = builder.mapping_scored(a.as_str(), b.as_str(), 0.7);
         }
@@ -419,9 +423,11 @@ fn a_profile_is_per_pattern_limits() {
     for case in 0..CASES {
         let c = Case::random(&mut rng);
         let configure = || {
-            let mut builder = FuzzyAhoCorasickBuilder::new()
-                .case_insensitive(c.insensitive)
-                .fold_diacritics(c.diacritics);
+            let mut builder = FuzzyAhoCorasickBuilder::new().case_insensitive(c.insensitive);
+            #[cfg(feature = "diacritics")]
+            {
+                builder = builder.fold_diacritics(c.diacritics);
+            }
             if let Some((a, b)) = &c.mapping {
                 builder = builder.mapping_scored(a.as_str(), b.as_str(), 0.7);
             }
@@ -464,6 +470,7 @@ fn a_profile_is_per_pattern_limits() {
 
 /// What folding diacritics does to a grapheme, and what it leaves alone.
 #[test]
+#[cfg(feature = "diacritics")]
 fn diacritics_fold_to_the_base_letter() {
     let fold = |g: &str| {
         crate::grapheme::Folding {
@@ -516,6 +523,7 @@ fn diacritics_fold_to_the_base_letter() {
 /// edit, full similarity, and a span on the haystack as given — however many bytes each spelling
 /// takes.
 #[test]
+#[cfg(feature = "diacritics")]
 fn accent_variants_match_exactly() {
     const VARIANTS: &[&[&str]] = &[
         &[
@@ -573,6 +581,7 @@ fn accent_variants_match_exactly() {
 /// Folding diacritics in the engine is searching the folded text for the folded patterns: the
 /// same matches over the same graphemes (byte offsets differ, the folded text being shorter).
 #[test]
+#[cfg(feature = "diacritics")]
 fn folding_diacritics_is_search_of_the_folded() {
     let mut rng = Rng(0xC0A5_1517_0000_0009);
     let mut compared = 0usize;

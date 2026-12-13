@@ -848,8 +848,8 @@ pub struct FuzzyAhoCorasick {
     pub(crate) penalties: FuzzyPenalties,
     /// Case insensitivity
     pub(crate) case_insensitive: bool,
-    /// Whether diacritics are folded: see
-    /// [`FuzzyAhoCorasickBuilder::fold_diacritics`](crate::FuzzyAhoCorasickBuilder::fold_diacritics).
+    /// Whether diacritics are folded (`FuzzyAhoCorasickBuilder::fold_diacritics`, with the
+    /// `diacritics` feature; always false without it).
     pub(crate) fold_diacritics: bool,
     /// The edit-limit profiles a search can run under, indexed by [`ProfileId`]. Entry `0` is
     /// [`ProfileId::DEFAULT`]: the builder's [`fuzzy`](crate::FuzzyAhoCorasickBuilder::fuzzy) limits

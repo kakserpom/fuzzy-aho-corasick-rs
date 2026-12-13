@@ -37,6 +37,12 @@ Then in code:
 use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits};
 ```
 
+Optional features:
+
+| Feature | Adds |
+| --- | --- |
+| `diacritics` | `FuzzyAhoCorasickBuilder::fold_diacritics`: accent-insensitive matching for Latin, Greek and Cyrillic letters. Off by default; depends on `unicode-normalization`. |
+
 > **Upgrading?** 0.6.0 adds edit-limit profiles (several limit settings over one automaton) with two
 > small breaking changes; 0.5.0 unified the `search_*` methods into `search(hay, &SearchOptions)` and
 > made searching fallible. See [`MIGRATING.md`](MIGRATING.md) for mechanical before/afters.
@@ -103,6 +109,7 @@ Builder options:
 | `fuzzy(FuzzyLimits)` | Global default edit limits for every pattern. |
 | `penalties(FuzzyPenalties)` | Cost of each edit type; shapes which edits are “cheaper”. |
 | `case_insensitive(bool)` | Unicode-aware case folding. |
+| `fold_diacritics(bool)` | Match a letter and its accented variants (`e`, `é`, `e` + a combining accent) exactly, at no penalty and no edit. Needs the `diacritics` feature. |
 | `beam_width(usize)` | Cap the active frontier to the K lowest-penalty states (approximate; faster). |
 | `auto_beam(budget, width)` | Stay exact until `budget` states are explored, then beam to `width` (see below). |
 | `similarity(&'static Similarity)` | Provide a custom grapheme similarity table (see [Custom Similarity](#custom-similarity)). |

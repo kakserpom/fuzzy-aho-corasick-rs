@@ -523,7 +523,8 @@ mod boundary_tests {
 pub(crate) struct Folding {
     /// Lower-case (see `FuzzyAhoCorasickBuilder::case_insensitive`).
     pub(crate) case: bool,
-    /// Drop combining marks (see `FuzzyAhoCorasickBuilder::fold_diacritics`).
+    /// Drop combining marks (see `FuzzyAhoCorasickBuilder::fold_diacritics`). Never set without
+    /// the `diacritics` feature.
     pub(crate) diacritics: bool,
 }
 
@@ -544,16 +545,17 @@ impl Folding {
         } else {
             Cow::Borrowed(grapheme)
         };
-        if !self.diacritics {
-            return cased;
+        #[cfg(feature = "diacritics")]
+        if self.diacritics
+            && let Some(stripped) = strip_diacritics(&cased)
+        {
+            return Cow::Owned(stripped);
         }
-        match strip_diacritics(&cased) {
-            Some(stripped) => Cow::Owned(stripped),
-            None => cased,
-        }
+        cased
     }
 }
 
+#[cfg(feature = "diacritics")]
 /// Whether diacritics are folded on `base`: a letter of the Latin, Greek or Cyrillic script.
 /// Elsewhere combining marks are not accents on a letter but part of how the script writes a
 /// syllable (an Indic vowel sign, a Hangul jamo), and dropping them would change the word.
@@ -569,6 +571,7 @@ fn folds_diacritics(base: char) -> bool {
     ) && base.is_alphabetic()
 }
 
+#[cfg(feature = "diacritics")]
 /// `grapheme` without its combining marks, if it is a Latin, Greek or Cyrillic letter carrying
 /// any — precomposed (`é`) or not (`e` + U+0301); `None` if there is nothing to drop.
 ///

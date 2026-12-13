@@ -220,6 +220,10 @@ impl FuzzyAhoCorasickBuilder {
     /// assert_eq!(texts.len(), 3);
     /// assert!(found.iter().all(|m| m.edits == 0 && m.similarity == 1.0));
     /// ```
+    ///
+    /// Requires the `diacritics` feature, which brings in the Unicode normalization tables.
+    #[cfg(feature = "diacritics")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "diacritics")))]
     #[must_use]
     pub fn fold_diacritics(mut self, value: bool) -> Self {
         self.fold_diacritics = value;
