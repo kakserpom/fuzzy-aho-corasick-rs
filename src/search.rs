@@ -1280,6 +1280,52 @@ impl FuzzyAhoCorasick {
             }
         };
 
+        // Whether a state at `node` carrying `penalties` is within the node's ceiling, the test a
+        // state is dropped by when it is expanded (see "Early pruning" in the loop). Applied to a
+        // child before it is queued: a child over its ceiling would only be queued, entered in
+        // the dedup table and then dropped — and on an automaton of many patterns, whose root
+        // ceiling (the push-time guards' bound) is far looser than most nodes', that is close to
+        // half of all states. Not with a beam, which selects among the queued states, so that
+        // what it keeps is unchanged.
+        let prune_at_push = self.beam_width.is_none() && self.auto_beam.is_none();
+        // The ceiling of a state at node `n` with the text consumed up to `j`: the penalty above
+        // which no pattern reachable from `n` can still be matched above the threshold.
+        //
+        // A pattern of length `L` tolerates `L * (1 - threshold / weight)`, so the ceiling is
+        // that of the longest pattern reachable (`Node::prune_len`). But a pattern longer than
+        // what is left of the text cannot be completed for free: each of its graphemes takes one
+        // of the text's or is deleted, so one of length `L` reached from depth `d` with `t`
+        // graphemes of text left costs at least `(L - d - t)` deletions more. Where a deletion
+        // costs more than the tolerance a grapheme adds (`clamp_to_text`, the usual case), the
+        // longer pattern is thus the harder to complete, and the ceiling is that of a pattern of
+        // length `d + t` at most. Near the end of the text — which for a short text is most of
+        // it — that is far below the longest pattern's.
+        //
+        // Not with mappings, where several pattern graphemes can take a single one of the text;
+        // and not with a beam, which is left to select among the states it always has.
+        let root_tolerance =
+            1.0 - similarity_threshold * (root.prune_len_over_weight / root.prune_len);
+        let clamp_to_text = !MAPPINGS && prune_at_push && pen.deletion >= root_tolerance;
+        let ceiling = |n: &Node, j: u32| -> f32 {
+            let longest = n.prune_len - n.prune_len_over_weight * similarity_threshold;
+            if !clamp_to_text {
+                return longest;
+            }
+            let completable = (n.depth + (text_len - j)) as f32;
+            if completable >= n.prune_len {
+                longest
+            } else {
+                // The same bound for the shorter length, with a margin for rounding: this one is
+                // not computed the way a match's similarity is.
+                let tolerance =
+                    1.0 - similarity_threshold * (n.prune_len_over_weight / n.prune_len);
+                completable * tolerance * 1.000_01 + 1e-5
+            }
+        };
+        let live_at = |node: u32, penalties: f32, j: u32| {
+            !prune_at_push || penalties <= ceiling(&trie[node as usize], j)
+        };
+
         let mut effective_beam = self.beam_width;
         let mut states_expanded = 0usize;
 
@@ -1404,9 +1450,7 @@ impl FuzzyAhoCorasick {
                 // penalties) — so pruning here cuts the entire subtree. This is tighter than the
                 // global `max_penalties` used for the push guards, and it reuses the node reference
                 // already loaded below, so it costs nothing extra on the hot path.
-                if penalties
-                    > node_ref.prune_len - node_ref.prune_len_over_weight * similarity_threshold
-                {
+                if penalties > ceiling(node_ref, j) {
                     continue;
                 }
 
@@ -1513,16 +1557,18 @@ impl FuzzyAhoCorasick {
                             graphemes.gs_text(j as usize),
                             next_node
                         );
-                        queue.push(State {
-                            node: next_node,
-                            j: j + 1,
-                            matched_end: j + 1,
-                            penalties,
-                            edits,
-                            packed_counts,
-                            #[cfg(debug_assertions)]
-                            notes: notes.clone(),
-                        });
+                        if live_at(next_node, penalties, j + 1) {
+                            queue.push(State {
+                                node: next_node,
+                                j: j + 1,
+                                matched_end: j + 1,
+                                penalties,
+                                edits,
+                                packed_counts,
+                                #[cfg(debug_assertions)]
+                                notes: notes.clone(),
+                            });
+                        }
                     }
 
                     // Substitutions require scanning every outgoing edge, so only do so when a
@@ -1647,7 +1693,7 @@ impl FuzzyAhoCorasick {
                                         }
                                     }
                                 }
-                            } else {
+                            } else if live_at(next_node, penalties + penalty, j + 1) {
                                 queue.push(State {
                                     node: next_node,
                                     j: j + 1,
@@ -1696,16 +1742,18 @@ impl FuzzyAhoCorasick {
                                     ((packed_counts >> 16) & 0xFF) + 1,
                                     edits + 1
                                 ));
-                                queue.push(State {
-                                    node: mt.next,
-                                    j: j + hlen,
-                                    matched_end: j + hlen,
-                                    penalties: new_penalties,
-                                    edits: edits + 1,
-                                    packed_counts: packed_counts + 0x1_0000,
-                                    #[cfg(debug_assertions)]
-                                    notes,
-                                });
+                                if live_at(mt.next, new_penalties, j + hlen) {
+                                    queue.push(State {
+                                        node: mt.next,
+                                        j: j + hlen,
+                                        matched_end: j + hlen,
+                                        penalties: new_penalties,
+                                        edits: edits + 1,
+                                        packed_counts: packed_counts + 0x1_0000,
+                                        #[cfg(debug_assertions)]
+                                        notes,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1774,7 +1822,7 @@ impl FuzzyAhoCorasick {
                                     packed_counts + 0x100_0000,
                                     start_byte,
                                 );
-                            } else {
+                            } else if live_at(node2, penalties + pen.swap, j + 2) {
                                 queue.push(State {
                                     node: node2,
                                     j: j + 2,
@@ -1831,7 +1879,7 @@ impl FuzzyAhoCorasick {
                                 packed_counts + 1,
                                 start_byte,
                             );
-                        } else {
+                        } else if live_at(node, penalties + pen.insertion, j + 1) {
                             queue.push(State {
                                 node,
                                 j: j + 1,
@@ -1945,7 +1993,7 @@ impl FuzzyAhoCorasick {
                                     }
                                 }
                             }
-                        } else {
+                        } else if live_at(next_node2, penalties + pen.deletion, j) {
                             queue.push(State {
                                 node: next_node2,
                                 j,

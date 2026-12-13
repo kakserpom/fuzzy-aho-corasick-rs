@@ -577,6 +577,23 @@ impl FuzzyAhoCorasickBuilder {
             node.prune_len = len;
             node.prune_len_over_weight = len / reach_weight[i];
         }
+        // Each node's depth: a parent has the lower index, so one pass in index order settles a
+        // trie; the loop only repeats if minimisation merged nodes of different depths.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 0..nodes.len() {
+                let below = nodes[i].depth + 1;
+                let children: Vec<u32> = nodes[i].transitions.values().copied().collect();
+                for child in children {
+                    let child = &mut nodes[child as usize];
+                    if child.depth < below {
+                        child.depth = below;
+                        changed = true;
+                    }
+                }
+            }
+        }
 
         // Precompute multi-character mapping transitions, keyed by the node they apply from. Each
         // configured rule becomes two directed rules (bidirectional); for every node we walk the

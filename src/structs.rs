@@ -403,6 +403,10 @@ pub(crate) struct Node {
     /// Failure link (classic AC fallback state).
     pub(crate) fail: u32,
 
+    /// How many pattern graphemes lead to this node from the root (the longest way, should
+    /// minimisation have merged nodes of different depths).
+    pub(crate) depth: u32,
+
     // ---- cold fields (second cache line) ----
     /// Outgoing edges keyed by the next grapheme. Holds every edge while the trie is built; the
     /// finished automaton keeps only the multi-byte ones, the only ones the search looks up here
@@ -635,6 +639,7 @@ impl Node {
             edge_bits: 0,
             dense: None,
             fail: 0,
+            depth: 0,
             output: Vec::new(),
             prune_len: 0.0,
             prune_len_over_weight: 0.0,
