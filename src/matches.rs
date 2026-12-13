@@ -2,9 +2,28 @@ use crate::{FuzzyMatch, FuzzyMatches, Order, Overlap, Segment, UniqueId, Unmatch
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 impl<'a> FuzzyMatches<'a> {
-    /// Apply a ranking `order` then an overlap `resolution` in place. Used by the options-driven
-    /// [`FuzzyAhoCorasick::search`](crate::FuzzyAhoCorasick::search).
-    pub(crate) fn apply(&mut self, order: Order, overlap: Overlap) {
+    /// The matches of `haystack` as assembled by the caller, in the given order — to be ranked and
+    /// resolved with [`apply`](Self::apply) like a search's own.
+    ///
+    /// This is for sharing one search between automata that hold some of the same patterns. What
+    /// a pattern matches in a haystack does not depend on the automaton's other patterns (unless a
+    /// beam is set, see [`beam_width`](crate::FuzzyAhoCorasickBuilder::beam_width)): an automaton
+    /// over the distinct patterns of several can be searched once, unsorted and with overlaps
+    /// kept, and each automaton's result assembled from the matches of its own patterns — with
+    /// [`FuzzyMatch::pattern`] and [`FuzzyMatch::pattern_index`] set to its own.
+    ///
+    /// Every match's `start..end` must be a range of `haystack` on `char` boundaries.
+    #[must_use]
+    pub fn from_matches(haystack: &'a str, matches: Vec<FuzzyMatch<'a>>) -> Self {
+        Self {
+            haystack,
+            inner: matches,
+        }
+    }
+
+    /// Apply a ranking `order` then an overlap `resolution` in place, as the options-driven
+    /// [`FuzzyAhoCorasick::search`](crate::FuzzyAhoCorasick::search) does with what it finds.
+    pub fn apply(&mut self, order: Order, overlap: Overlap) {
         match order {
             Order::Unsorted => {}
             Order::Default => self.default_sort(),

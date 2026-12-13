@@ -48,10 +48,12 @@
 mod builder;
 mod error;
 mod grapheme;
+/// Property tests against that reference.
+#[cfg(test)]
+mod independence;
 mod matches;
 mod options;
 mod prefilter;
-/// Property tests against that reference.
 #[cfg(test)]
 mod property;
 mod query;

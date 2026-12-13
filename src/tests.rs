@@ -2434,7 +2434,9 @@ fn profile_matches_dedicated_automaton() {
 }
 
 /// `Node` is the unit the search streams through; its size is part of the memory/speed budget.
+/// (A debug build's nodes carry extra fields.)
 #[test]
+#[cfg(not(debug_assertions))]
 fn node_is_96_bytes() {
     assert_eq!(std::mem::size_of::<crate::structs::Node>(), 96);
 }

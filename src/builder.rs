@@ -199,6 +199,11 @@ impl FuzzyAhoCorasickBuilder {
     /// - `None` (default): unlimited, explores all states (most accurate)
     /// - `Some(100-500)`: good balance for most use cases
     /// - `Some(50-100)`: faster but may miss some fuzzy matches
+    ///
+    /// With a beam, which states survive depends on every pattern of the automaton, so a
+    /// pattern's matches are no longer independent of its neighbours: results cannot be shared
+    /// between automata as [`FuzzyMatches::from_matches`](crate::FuzzyMatches::from_matches)
+    /// describes. The same goes for [`auto_beam`](Self::auto_beam) once its budget is spent.
     #[must_use]
     pub fn beam_width(mut self, width: usize) -> Self {
         self.beam_width = Some(width);
