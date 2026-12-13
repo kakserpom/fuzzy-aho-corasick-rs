@@ -908,7 +908,10 @@ impl FuzzyAhoCorasick {
                 }
             }
             let ch = graphemes.gs_first_char(i);
-            let ch_ascii = (ch as u32) < 128;
+            // Whether the grapheme is an ASCII byte, which the edge bitmap can answer for. An
+            // ASCII first `char` is not enough: it may begin a longer grapheme (`a` with a
+            // combining accent), which has an edge of its own.
+            let ch_ascii = (ch as u32) < 128 && (G::SINGLE_BYTE || graphemes.gs_text(i).len() == 1);
             // Advance one grapheme, descending failure links until some state has a transition on
             // `ch` (or we fall off the root, which matches the empty string). Amortised O(1):
             // every failure-link step strictly decreases the state's depth, and each successful
@@ -1287,9 +1290,13 @@ impl FuzzyAhoCorasick {
         for start in 0..text_chars.len() {
             // 2-gram window skip: cheaply reject windows that cannot produce a match.
             if let Some((first_bits, second_bits)) = window_skip {
+                // The bitmaps hold single-byte edges, so they speak for a text grapheme only if it
+                // is a single byte too: an ASCII `char` may just be the first of a longer grapheme
+                // (`a` with a combining accent), which matches other edges.
+                let single_byte = |idx: usize| G::SINGLE_BYTE || graphemes.gs_text(idx).len() == 1;
                 let ch = text_chars[start];
                 let ch_idx = ch as u32;
-                if ch_idx < 128 && (first_bits >> ch_idx) & 1 == 0 {
+                if ch_idx < 128 && single_byte(start) && (first_bits >> ch_idx) & 1 == 0 {
                     // text[start] is not a first or second char.
                     // Check if text[start+1] is a second char (substitution dead-end filter).
                     let next_idx = start + 1;
@@ -1298,7 +1305,10 @@ impl FuzzyAhoCorasick {
                     }
                     let next_ch = text_chars[next_idx];
                     let next_ch_idx = next_ch as u32;
-                    if next_ch_idx < 128 && (second_bits >> next_ch_idx) & 1 == 0 {
+                    if next_ch_idx < 128
+                        && single_byte(next_idx)
+                        && (second_bits >> next_ch_idx) & 1 == 0
+                    {
                         continue; // text[start+1] not a second char — skip
                     }
                     // Non-ASCII next_ch or in second_chars: don't skip
