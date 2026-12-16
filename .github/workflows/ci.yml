@@ -68,10 +68,21 @@ jobs:
       # boundary depends on. Neither runs a search, so neither is affected by Miri's slowdown. The
       # heavier property sweeps are deliberately left out — they would blow the timeout, and the code
       # they exercise is already covered here through the search tests above.
+      #
+      # `--exact` with full paths, not substring filters: a filter like `unicode` or
+      # `case_insensitive` also matches the property sweeps (`consistency::*`,
+      # `prefilter_matches_full_search_unicode`, ...), and those alone blow the 20-minute timeout.
       - run: >-
-          cargo miri test --
-          exact_match extra_letter missing_letter substitution swap
-          case_insensitive unicode ascii_byte_table reverse_grapheme_iteration
+          cargo miri test -- --exact
+          tests::test_exact_match
+          tests::test_extra_letter
+          tests::test_missing_letter
+          tests::test_substitution
+          tests::test_swap
+          tests::test_case_insensitive_ascii
+          tests::test_unicode_cyrillic
+          grapheme::boundary_tests::ascii_byte_table_yields_the_right_character
+          grapheme::boundary_tests::reverse_grapheme_iteration_agrees_with_forward
 
   clippy:
     name: Clippy
