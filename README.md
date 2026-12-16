@@ -30,7 +30,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = "0.7"
+fuzzy-aho-corasick = "0.8"
 ```
 
 Then in code:

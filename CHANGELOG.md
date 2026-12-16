@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+Additive: code that compiled against 0.7 compiles against 0.8, and search results are unchanged.
+
 ### Added
 
 - **`SharedSearch`**: one search of a haystack shared by many automata, as a type. 0.7.0 gave the

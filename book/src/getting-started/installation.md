@@ -4,7 +4,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = "0.7"
+fuzzy-aho-corasick = "0.8"
 ```
 
 Or with `cargo add`:
@@ -24,7 +24,7 @@ and [`memchr`](https://crates.io/crates/memchr)) and builds on stable Rust (edit
 
 ```toml
 [dependencies]
-fuzzy-aho-corasick = { version = "0.7", features = ["diacritics"] }
+fuzzy-aho-corasick = { version = "0.8", features = ["diacritics"] }
 ```
 
 Then bring the common types into scope:

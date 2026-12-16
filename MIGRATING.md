@@ -1,3 +1,11 @@
+# Migrating from 0.7.x to 0.8.0
+
+Nothing to do: 0.8.0 is additive and search results are unchanged. It adds `SharedSearch`, which
+does what 0.7.0 left to the caller with `FuzzyMatches::from_matches` — a shared search by hand
+keeps working, and can be replaced by `SharedSearch::new(automata, haystack, &opts)` and
+`matches_for(&automaton)`. `SearchError` has a new variant, `Unshareable`; the enum is
+`#[non_exhaustive]`, so a `match` on it already has a wildcard arm.
+
 # Migrating from 0.6.x to 0.7.0
 
 Version 0.7.0 has no breaking API change: code that compiled against 0.6 compiles against 0.7. It is
