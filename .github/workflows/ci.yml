@@ -94,6 +94,19 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
+  # Build the API docs the way docs.rs does (nightly, all features, `--cfg docsrs`). A plain
+  # `cargo doc` never sets `docsrs`, so it cannot see a `cfg_attr(docsrs, ...)` that only nightly
+  # rustdoc rejects -- 0.7.0's docs.rs build failed exactly that way, after the crate was published.
+  docs:
+    name: Docs (docs.rs)
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: --cfg docsrs -D warnings
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo doc --no-deps --all-features
+
   fmt:
     name: Format
     runs-on: ubuntu-latest

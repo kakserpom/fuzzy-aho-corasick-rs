@@ -1,5 +1,6 @@
 #![warn(clippy::pedantic)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 // The automaton deliberately stores node indices and grapheme positions as `u32` to keep the
 // hot-path structs compact; the corresponding `usize -> u32` casts are sound for any realistic
 // input (fewer than ~4 billion nodes, haystacks under ~4 GiB — see `search_raw`).
