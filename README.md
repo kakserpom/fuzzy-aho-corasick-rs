@@ -18,8 +18,8 @@ High-performance, Unicode-aware, safe Rust implementation of the Aho–Corasick 
 - **Fuzzy Replacer**: Find-and-replace fuzzily while preserving surrounding context.
 - **Segmentation API**: Split input into matched / unmatched segments via `segment_iter` / `segment_text`.
 - **Customizable Scoring**: Weighting and penalty tuning for substitution, insertion, deletion, and swap.
-- **Shared Search Across Automata**: Many automata over overlapping pattern sets can share one search of a
-  haystack — each gets exactly the result its own `search` would return.
+- **Shared Search Across Automata**: `SharedSearch` searches a haystack once for many automata over overlapping
+  pattern sets — each gets exactly the result its own `search` would return.
 - **Bounded Worst Case**: Optional beam search and an opt-in automatic beam keep pathological inputs from blowing up.
 - **Streaming**: Search a `Read` source incrementally in constant memory (files, sockets, pipes — any size) via callback, iterator, or parallel APIs, with absolute `u64` offsets — or stream fuzzy find-and-replace straight to a `Write` sink.
 - **Bit-Parallel Pre-Filter**: Opt-in fast lane that skips regions that provably can't match, with **identical results** — a multiple-× speedup on large, sparse inputs.
@@ -234,16 +234,23 @@ for record in &records {
 }
 ```
 
-The automata must have the same settings (similarity data, penalties, case and diacritics folding, the
-symbol-similarity floor); `SharedSearch::new` checks it and fails with `SearchError::Unshareable` otherwise.
-`matches_for` returns `None` for an automaton that was not among those searched for. Underneath is
-`FuzzyMatches::from_matches`, which assembles a result from matches found elsewhere, should you need to share a
-search some other way.
+What to know:
 
-This holds for every setting except a **beam** (`beam_width`, or `auto_beam` once its budget is spent): a beam keeps the
-best states of the whole frontier, whichever patterns they belong to, so with a beam a pattern's matches *do* depend
-on its neighbours and the search must not be shared: `SharedSearch::new` refuses an automaton with a beam, and one
-with multi-character mappings, which it cannot rebuild. See the
+- **Same settings.** The automata must agree on similarity data, penalties, case and diacritics folding and the
+  symbol-similarity floor. Their patterns, weights and limits may differ in any way.
+- **Profiles by position.** `opts.profile` is taken by its position in each automaton, so build the automata from
+  builders that add the same profiles in the same order.
+- **No beam, no mappings.** A beam (`beam_width`, or `auto_beam`) keeps the best states of the whole frontier,
+  whichever patterns they belong to, so with a beam a pattern's matches *do* depend on its neighbours. Multi-character
+  mappings are not kept in a form another automaton can be built from.
+- **Refusals are explicit.** `SharedSearch::new` fails with `SearchError::Unshareable` for an automaton that breaks one
+  of the rules above; `matches_for` returns `None` for an automaton that was not among those searched for.
+- **Unsorted results come by position.** With a ranking order the result is the automaton's own, match for match; an
+  unsorted search of one automaton promises no order, so there the two agree as sets.
+
+`SharedSearch` borrows the haystack and holds no reference to the automata, so it can outlive them or be kept beside
+them. Underneath is `FuzzyMatches::from_matches`, which assembles a result from matches found elsewhere, should you
+need to share a search some other way. See the
 [guide](https://kakserpom.github.io/fuzzy-aho-corasick-rs/searching/search.html#sharing-one-search-between-automata).
 
 ## Bounding Worst-Case Work
