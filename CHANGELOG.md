@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`SharedSearch`**: one search of a haystack shared by many automata, as a type. 0.7.0 gave the
+  pieces (`FuzzyMatches::from_matches`, `FuzzyMatches::apply`) and left the caller to build the
+  automaton over the distinct patterns, tell the patterns apart and assemble each result.
+  `SharedSearch::new(automata, haystack, &opts)` builds that automaton from the automata
+  themselves and searches it once; `matches_for(&automaton)` returns what that automaton's own
+  `search` with the same options does. Two patterns are searched as one when their text, weight
+  and edit limits under the profile agree — not their text alone. The automata must share their
+  settings and have neither a beam nor multi-character mappings: `new` fails with the new
+  `SearchError::Unshareable(Unshareable)` otherwise, and `matches_for` returns `None` for an
+  automaton that was not searched for. The independence sweep now runs through it too.
+
 ## [0.7.0] - 2026-12-13
 
 Search results change for text containing a grapheme of several code points (a letter followed by

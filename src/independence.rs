@@ -18,7 +18,7 @@
  * ---------------------------------------------------------------------- */
 use crate::{
     FuzzyAhoCorasick, FuzzyAhoCorasickBuilder, FuzzyLimits, FuzzyMatch, FuzzyMatches, Order,
-    Overlap, Pattern, ProfileId, SearchOptions, Similarity,
+    Overlap, Pattern, ProfileId, SearchError, SearchOptions, SharedSearch, Similarity,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -227,6 +227,28 @@ fn sweep(setup: &Setup, seed: u64, cases: u32) -> (usize, Vec<String>) {
                         canonical(&own_result),
                         canonical(&assembled)
                     ));
+                }
+                // And `SharedSearch`, which does the same for any automata of one configuration:
+                // each takes from one search what its own search returns. (Automata with a beam
+                // or mappings are refused, whatever the beam's width.)
+                let opts = raw.profile(alone_profile).order(order).overlap(overlap);
+                match SharedSearch::new([&alone, &together], &haystack, &opts) {
+                    Ok(shared_search) => {
+                        for (name, engine) in [("alone", &alone), ("together", &together)] {
+                            let own_result = engine.search(&haystack, &opts).unwrap();
+                            let taken = shared_search.matches_for(engine);
+                            if taken.as_ref().map(&canonical) != Some(canonical(&own_result)) {
+                                mismatches.push(format!(
+                                    "{} SharedSearch {name} {order:?} {overlap:?}\n own={:?}\n taken={:?}",
+                                    describe(),
+                                    canonical(&own_result),
+                                    taken.as_ref().map(&canonical)
+                                ));
+                            }
+                        }
+                    }
+                    Err(SearchError::Unshareable(_)) => {}
+                    Err(error) => mismatches.push(format!("{} SharedSearch: {error}", describe())),
                 }
             }
         }

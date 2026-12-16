@@ -208,52 +208,42 @@ The same orderings and resolvers are also exposed as in-place methods on the ret
 What a pattern matches in a haystack does not depend on the other patterns in its automaton. So when one haystack has
 to be searched by many automata that share most of their patterns (say, one small automaton per record), it is
 cheaper to search **one** automaton built over all their distinct patterns, with the same settings, and give each
-automaton the matches of its own patterns:
+automaton the matches of its own patterns.
 
-1. Search the shared automaton with the default `Order::Unsorted` / `Overlap::Keep`, which returns every match above
-   the threshold.
-2. For each automaton, collect the matches of its patterns (with `pattern` and `pattern_index` set to its own) into
-   `FuzzyMatches::from_matches`.
-3. Rank and resolve them with `FuzzyMatches::apply`. The result is identical to that automaton's own `search` with
-   those options.
+`SharedSearch` does this: it searches the haystack once for the distinct patterns of the automata it is given, and
+`matches_for` gives each automaton what its own `search` with the same options returns. Two patterns are searched as
+one when their text, weight and edit limits (under the profile searched) agree.
 
 ```rust
-use fuzzy_aho_corasick::{
-    FuzzyAhoCorasickBuilder, FuzzyLimits, FuzzyMatch, FuzzyMatches, Order, Overlap, SearchOptions,
-};
+use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits, SearchOptions, SharedSearch};
 
 let build = |patterns: &[&str]| {
     FuzzyAhoCorasickBuilder::new()
         .fuzzy(FuzzyLimits::new().edits(1))
         .build(patterns.iter().copied())
 };
-let one = build(&["ivanov", "ivan"]);
-let shared = build(&["ivanov", "ivan", "petrov", "petr"]);
+let records = [build(&["ivanov", "ivan"]), build(&["petrov", "ivan"])];
 
-let hay = "ivan ivanof";
-let raw = shared.search(hay, &SearchOptions::new().threshold(0.7)).unwrap();
-let own: Vec<FuzzyMatch> = one
-    .patterns()
-    .iter()
-    .enumerate()
-    .flat_map(|(pattern_index, pattern)| {
-        raw.iter()
-            .filter(move |m| m.pattern.pattern == pattern.pattern)
-            .map(move |m| FuzzyMatch { pattern_index, pattern, ..m.clone() })
-    })
-    .collect();
-let mut assembled = FuzzyMatches::from_matches(hay, own);
-assembled.apply(Order::Default, Overlap::NonOverlapping);
-
-let direct = one
-    .search(hay, &SearchOptions::new().threshold(0.7).sorted().non_overlapping())
-    .unwrap();
-assert_eq!(assembled.inner, direct.inner);
+let hay = "ivan ivanof and petrov";
+let opts = SearchOptions::new().threshold(0.7).sorted().non_overlapping();
+let shared = SharedSearch::new(&records, hay, &opts).unwrap();
+for record in &records {
+    let taken = shared.matches_for(record).unwrap();
+    let direct = record.search(hay, &opts).unwrap();
+    assert_eq!(taken.inner, direct.inner);
+}
 ```
+
+The automata must have the same settings (similarity data, penalties, case and diacritics folding, the
+symbol-similarity floor); `SharedSearch::new` checks it and fails with `SearchError::Unshareable` otherwise.
+`matches_for` returns `None` for an automaton that was not among those searched for. Underneath is
+`FuzzyMatches::from_matches`, which assembles a result from matches found elsewhere, should you need to share a
+search some other way.
 
 This holds for every setting except a **beam** (`beam_width`, or `auto_beam` once its budget is spent): a beam keeps the
 best states of the whole frontier, whichever patterns they belong to, so with a beam a pattern's matches *do* depend
-on its neighbours and the search must not be shared. See the
+on its neighbours and the search must not be shared: `SharedSearch::new` refuses an automaton with a beam, and one
+with multi-character mappings, which it cannot rebuild. See the
 [guide](https://kakserpom.github.io/fuzzy-aho-corasick-rs/searching/search.html#sharing-one-search-between-automata).
 
 ## Bounding Worst-Case Work

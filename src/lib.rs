@@ -66,6 +66,7 @@ mod query;
 mod reference;
 mod replacer;
 mod search;
+mod shared;
 mod stream;
 /// The crate's public data types (patterns, limits, penalties, matches, segments, …). Everything
 /// here is also re-exported at the crate root, so `use fuzzy_aho_corasick::Pattern` and
@@ -113,6 +114,7 @@ pub use error::SearchError;
 pub use options::{DEFAULT_THRESHOLD, Order, Overlap, SearchOptions};
 pub use prefilter::Prefiltered;
 pub use replacer::FuzzyReplacer;
+pub use shared::{SharedSearch, Unshareable};
 pub use stream::{StreamMatch, StreamMatches};
 /// Index of a pattern within the automaton's pattern list — the `pattern_index` on a
 /// [`FuzzyMatch`], and the position of a pattern in the slice passed to `build`.

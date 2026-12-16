@@ -22,6 +22,8 @@ pub enum SearchError {
         /// How many profiles the automaton has (valid ids are `0..profiles`).
         profiles: usize,
     },
+    /// An automaton cannot take part in a [`SharedSearch`](crate::SharedSearch).
+    Unshareable(crate::Unshareable),
 }
 
 impl core::fmt::Display for SearchError {
@@ -37,6 +39,12 @@ impl core::fmt::Display for SearchError {
                 "edit-limit profile {} does not exist; this automaton has {profiles}",
                 profile.index()
             ),
+            SearchError::Unshareable(why) => {
+                write!(
+                    f,
+                    "an automaton cannot share a search with the others: {why}"
+                )
+            }
         }
     }
 }

@@ -66,6 +66,20 @@ impl FuzzyAhoCorasickBuilder {
         }
     }
 
+    /// A builder with the settings of `engine` that every match depends on beside the patterns
+    /// and their limits: for the automaton a [`SharedSearch`](crate::SharedSearch) searches in
+    /// the place of several. No limits, profiles, mappings or beam.
+    pub(crate) fn with_settings_of(engine: &FuzzyAhoCorasick) -> Self {
+        Self {
+            similarity: Some(engine.similarity),
+            penalties: engine.penalties.clone(),
+            case_insensitive: engine.case_insensitive,
+            fold_diacritics: engine.fold_diacritics,
+            min_symbol_similarity: engine.min_symbol_similarity,
+            ..Self::new()
+        }
+    }
+
     /// Add an edit-limit profile: `limits` gives each pattern's limits under it (`None` = exact
     /// only). Returns the id to select it with [`SearchOptions::profile`](crate::SearchOptions::profile).
     ///
