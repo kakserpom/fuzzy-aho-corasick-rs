@@ -18,6 +18,8 @@ High-performance, Unicode-aware, safe Rust implementation of the Aho–Corasick 
 - **Fuzzy Replacer**: Find-and-replace fuzzily while preserving surrounding context.
 - **Segmentation API**: Split input into matched / unmatched segments via `segment_iter` / `segment_text`.
 - **Customizable Scoring**: Weighting and penalty tuning for substitution, insertion, deletion, and swap.
+- **Shared Search Across Automata**: Many automata over overlapping pattern sets can share one search of a
+  haystack — each gets exactly the result its own `search` would return.
 - **Bounded Worst Case**: Optional beam search and an opt-in automatic beam keep pathological inputs from blowing up.
 - **Streaming**: Search a `Read` source incrementally in constant memory (files, sockets, pipes — any size) via callback, iterator, or parallel APIs, with absolute `u64` offsets — or stream fuzzy find-and-replace straight to a `Write` sink.
 - **Bit-Parallel Pre-Filter**: Opt-in fast lane that skips regions that provably can't match, with **identical results** — a multiple-× speedup on large, sparse inputs.
@@ -200,6 +202,59 @@ let opts = SearchOptions::new()
 The same orderings and resolvers are also exposed as in-place methods on the returned [`FuzzyMatches`]
 (`default_sort()`, `greedy_sort()`, `coverage_weighted_sort()`, `non_overlapping()`,
 `non_overlapping_unique()`) if you want to refine a raw result set by hand.
+
+## Sharing One Search Between Automata
+
+What a pattern matches in a haystack does not depend on the other patterns in its automaton. So when one haystack has
+to be searched by many automata that share most of their patterns (say, one small automaton per record), it is
+cheaper to search **one** automaton built over all their distinct patterns, with the same settings, and give each
+automaton the matches of its own patterns:
+
+1. Search the shared automaton with the default `Order::Unsorted` / `Overlap::Keep`, which returns every match above
+   the threshold.
+2. For each automaton, collect the matches of its patterns (with `pattern` and `pattern_index` set to its own) into
+   `FuzzyMatches::from_matches`.
+3. Rank and resolve them with `FuzzyMatches::apply`. The result is identical to that automaton's own `search` with
+   those options.
+
+```rust
+use fuzzy_aho_corasick::{
+    FuzzyAhoCorasickBuilder, FuzzyLimits, FuzzyMatch, FuzzyMatches, Order, Overlap, SearchOptions,
+};
+
+let build = |patterns: &[&str]| {
+    FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(1))
+        .build(patterns.iter().copied())
+};
+let one = build(&["ivanov", "ivan"]);
+let shared = build(&["ivanov", "ivan", "petrov", "petr"]);
+
+let hay = "ivan ivanof";
+let raw = shared.search(hay, &SearchOptions::new().threshold(0.7)).unwrap();
+let own: Vec<FuzzyMatch> = one
+    .patterns()
+    .iter()
+    .enumerate()
+    .flat_map(|(pattern_index, pattern)| {
+        raw.iter()
+            .filter(move |m| m.pattern.pattern == pattern.pattern)
+            .map(move |m| FuzzyMatch { pattern_index, pattern, ..m.clone() })
+    })
+    .collect();
+let mut assembled = FuzzyMatches::from_matches(hay, own);
+assembled.apply(Order::Default, Overlap::NonOverlapping);
+
+let direct = one
+    .search(hay, &SearchOptions::new().threshold(0.7).sorted().non_overlapping())
+    .unwrap();
+assert_eq!(assembled.inner, direct.inner);
+```
+
+This holds for every setting except a **beam** (`beam_width`, or `auto_beam` once its budget is spent): a beam keeps the
+best states of the whole frontier, whichever patterns they belong to, so with a beam a pattern's matches *do* depend
+on its neighbours and the search must not be shared. See the
+[guide](https://kakserpom.github.io/fuzzy-aho-corasick-rs/searching/search.html#sharing-one-search-between-automata).
 
 ## Bounding Worst-Case Work
 

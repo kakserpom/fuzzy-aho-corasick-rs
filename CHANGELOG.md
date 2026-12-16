@@ -35,9 +35,23 @@ a combining accent); see `MIGRATING.md`. No API is removed or changed.
   — precomposed or with combining marks — are one symbol, matched exactly at no penalty and without
   spending an edit, the way case is under `case_insensitive`. Latin, Greek and Cyrillic letters;
   spans stay on the haystack as given. Depends on `unicode-normalization`.
-- **`FuzzyMatches::from_matches`** and a public **`FuzzyMatches::apply`**, for sharing one search
-  between automata that hold some of the same patterns: search an automaton over their distinct
-  patterns once, then assemble, rank and resolve each automaton's own result.
+- **Sharing one search between automata: `FuzzyMatches::from_matches`** and a public
+  **`FuzzyMatches::apply`**. What a pattern matches in a haystack does not depend on the other
+  patterns of its automaton, so when the same haystack has to be searched by many automata that hold
+  some of the same patterns (one small automaton per record, say), one automaton over their distinct
+  patterns can be searched once instead:
+
+  1. search the shared automaton with the default `Order::Unsorted` / `Overlap::Keep` — every match
+     above the threshold;
+  2. for each automaton, collect the matches of its own patterns (with its own `pattern` and
+     `pattern_index`) into `FuzzyMatches::from_matches`;
+  3. rank and resolve them with `FuzzyMatches::apply` — the result is exactly what that automaton's
+     own `search` with those options returns.
+
+  This holds for every setting except a beam (`beam_width`, or `auto_beam` past its budget), which
+  keeps the best states of the whole frontier and so makes a pattern's matches depend on its
+  neighbours. A sweep test checks the independence over the engine's configurations. Worked example:
+  [Sharing one search between automata](https://kakserpom.github.io/fuzzy-aho-corasick-rs/searching/search.html#sharing-one-search-between-automata).
 
 ### Performance
 
