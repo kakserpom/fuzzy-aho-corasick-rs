@@ -84,6 +84,149 @@ impl core::fmt::Display for Unshareable {
     }
 }
 
+/// The letters of a haystack: what tells, before any search, that a pattern cannot match in it.
+/// ASCII haystacks only; any other rules nothing out.
+struct HaystackLetters {
+    /// The haystack's bytes, folded as the search folds them; `None` when it is not ASCII.
+    bytes: Option<Vec<u8>>,
+    /// Per letter, the least a pattern's letter costs when the text it is matched in has none
+    /// left to match it exactly: deleted, or substituted for the haystack's letter most like it.
+    missing: [f32; 128],
+}
+
+impl HaystackLetters {
+    fn new(haystack: &str, settings: &Settings) -> Self {
+        let mut missing = [0.0f32; 128];
+        if !haystack.is_ascii() {
+            return Self {
+                bytes: None,
+                missing,
+            };
+        }
+        let fold = |byte: u8| {
+            if settings.case_insensitive {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            }
+        };
+        let bytes: Vec<u8> = haystack.bytes().map(fold).collect();
+        let mut present = [false; 128];
+        for &byte in &bytes {
+            present[usize::from(byte)] = true;
+        }
+        let present: Vec<u8> = (0..128u8)
+            .filter(|&byte| present[usize::from(byte)])
+            .collect();
+        for (letter, cost) in (0..128u8).zip(missing.iter_mut()) {
+            let mut least = settings.penalties.deletion;
+            for &other in &present {
+                if other == letter {
+                    continue;
+                }
+                let sim = settings.similarity.get(letter as char, other as char);
+                if sim >= settings.min_symbol_similarity {
+                    least = least.min(settings.penalties.substitution * (1.0 - sim));
+                }
+            }
+            *cost = least.max(0.0);
+        }
+        Self {
+            bytes: Some(bytes),
+            missing,
+        }
+    }
+
+    /// Whether `pattern` certainly has no match above `threshold`.
+    ///
+    /// Each grapheme of a pattern is matched to a haystack grapheme of its own, substituted for
+    /// one, or deleted (a swap matches two to two), and a match spans no more of the haystack
+    /// than the pattern's length and the insertions it may make. So wherever the match lies,
+    /// it lies in a stretch of that length, and the letters the pattern has more of than the
+    /// stretch each cost an edit, and at least the cheapest one. A pattern that every stretch
+    /// costs too much is ruled out.
+    fn rules_out(&self, pattern: &Pattern, threshold: f32, settings: &Settings) -> bool {
+        let Some(haystack) = self.bytes.as_deref() else {
+            return false;
+        };
+        let text = pattern.pattern.as_bytes();
+        if !pattern.pattern.is_ascii() || text.len() != pattern.grapheme_len || text.is_empty() {
+            return false;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let total = text.len() as f32;
+        // What a match may cost: `(total - penalties) / total * weight >= threshold`, with a
+        // margin for the order the search adds its penalties in.
+        if pattern.weight <= 0.0 {
+            return false;
+        }
+        let budget = (total - (threshold - 1e-4) * total / pattern.weight) * 1.001;
+        let bounds = pattern.limits.as_ref().map(FuzzyLimits::effective_bounds);
+        // The edits a match may make of each kind the count is of.
+        let (max_edits, max_missing, max_insertions) =
+            bounds.map_or((u32::MAX, u32::MAX, u32::MAX), |b| {
+                (
+                    u32::from(b.edits),
+                    u32::from(b.deletions) + u32::from(b.substitutions),
+                    u32::from(b.insertions).min(u32::from(b.edits)),
+                )
+            });
+        let affordable = if settings.penalties.insertion > 0.0 && budget >= 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                (budget / settings.penalties.insertion) as u32
+            }
+        } else {
+            u32::MAX
+        };
+        let window = text
+            .len()
+            .saturating_add(max_insertions.min(affordable) as usize)
+            .min(haystack.len());
+        let fold = |byte: u8| {
+            if settings.case_insensitive {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            }
+        };
+        // Per letter: how many more of it the pattern has than the stretch.
+        let mut short = [0i16; 128];
+        let mut edits = 0u32;
+        let mut penalties = 0.0f32;
+        for &byte in text {
+            let byte = usize::from(fold(byte));
+            short[byte] += 1;
+            edits += 1;
+            penalties += self.missing[byte];
+        }
+        let fits = |edits: u32, penalties: f32| {
+            edits <= max_edits && edits <= max_missing && penalties <= budget
+        };
+        for (at, &byte) in haystack.iter().enumerate() {
+            let entering = usize::from(byte);
+            if short[entering] > 0 {
+                edits -= 1;
+                penalties -= self.missing[entering];
+            }
+            short[entering] -= 1;
+            if at >= window {
+                let leaving = usize::from(haystack[at - window]);
+                short[leaving] += 1;
+                if short[leaving] > 0 {
+                    edits += 1;
+                    penalties += self.missing[leaving];
+                }
+            }
+            // (The sum is kept by adding and taking away: a little slack for what that loses.)
+            if at + 1 >= window && fits(edits, penalties - 1e-3) {
+                return false;
+            }
+        }
+        haystack.len() >= window && window > 0 || !fits(edits, penalties - 1e-3)
+    }
+}
+
 /// One haystack searched once for the patterns of many automata.
 ///
 /// What a pattern matches in a haystack — every span above the threshold, with its best
@@ -185,6 +328,32 @@ impl<'h> SharedSearch<'h> {
             }
         }
         let mut found: FxHashMap<Key, Vec<Found>> = FxHashMap::default();
+        // A pattern whose letters every stretch of the haystack lacks too many of matches
+        // nowhere in it: it is left out of the search, and has no matches. A haystack is
+        // usually like few of the patterns, so this is much of them.
+        if let Some(settings) = settings.as_ref() {
+            let letters = HaystackLetters::new(haystack, settings);
+            let mut kept: Vec<Pattern> = Vec::with_capacity(patterns.len());
+            let mut new_index: Vec<Option<usize>> = Vec::with_capacity(patterns.len());
+            for pattern in patterns {
+                if letters.rules_out(&pattern, opts.threshold, settings) {
+                    new_index.push(None);
+                } else {
+                    new_index.push(Some(kept.len()));
+                    kept.push(pattern);
+                }
+            }
+            patterns = kept;
+            keys.retain(|key, index| {
+                if let Some(new) = new_index[*index] {
+                    *index = new;
+                    true
+                } else {
+                    found.insert(key.clone(), Vec::new());
+                    false
+                }
+            });
+        }
         if let Some(first) = first {
             // Every pattern carries the limits it has under the profile as its own, so the one
             // automaton over them is searched under its default profile.
@@ -366,5 +535,93 @@ mod tests {
         }
         assert_eq!(shared.matches_for(&strict).unwrap().len(), 1);
         assert!(shared.matches_for(&loose).unwrap().len() > 1);
+    }
+
+    /// A pattern the letters of the haystack rule out has no match in it by its own search —
+    /// under every kind of limits, with similar letters, at thresholds low and high.
+    #[test]
+    fn a_pattern_ruled_out_by_its_letters_matches_nowhere() {
+        // A small deterministic generator: the test must not depend on a crate for it.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let alphabet = b"abcdeinorst ";
+        let word = |next: &mut dyn FnMut(usize) -> usize, len: usize| -> String {
+            (0..len)
+                .map(|_| alphabet[next(alphabet.len() - 1)] as char)
+                .collect()
+        };
+        let limits = [
+            FuzzyLimits::new().edits(1),
+            FuzzyLimits::new().edits(3),
+            FuzzyLimits::new().insertions(3).deletions(1),
+            FuzzyLimits::new()
+                .insertions(2)
+                .substitutions(1)
+                .swaps(1)
+                .deletions(1),
+            FuzzyLimits::new().substitutions(2),
+        ];
+        let (mut ruled_out, mut kept, mut matched) = (0, 0, 0);
+        for round in 0..4000 {
+            let limit = limits[round % limits.len()].clone();
+            let threshold = [0.4, 0.6, 0.8][round % 3];
+            let len = 2 + next(7);
+            let pattern = word(&mut next, len);
+            let haystack: String = (0..=next(3))
+                .map(|_| {
+                    let len = 1 + next(8);
+                    word(&mut next, len)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let builder = || {
+                let builder = Builder::new().case_insensitive(round % 2 == 0);
+                if round % 5 == 0 {
+                    builder.min_symbol_similarity(0.5)
+                } else {
+                    builder
+                }
+            };
+            let engine = builder().build([Pattern::from(pattern.as_str()).fuzzy(limit)]);
+            let settings = Settings::of(&engine);
+            let letters = HaystackLetters::new(&haystack, &settings);
+            let opts = SearchOptions::new().threshold(threshold);
+            let own = engine.search(&haystack, &opts).unwrap();
+            // The pattern as the shared search holds it: with its limits under the profile.
+            let (_, limits_under_profile) = pattern_key(&engine, 0, opts.profile).unwrap();
+            let held = Pattern {
+                limits: limits_under_profile,
+                ..engine.patterns[0].clone()
+            };
+            if letters.rules_out(&held, threshold, &settings) {
+                ruled_out += 1;
+                assert_eq!(
+                    own.iter().count(),
+                    0,
+                    "{pattern:?} in {haystack:?} at {threshold}: {:?}",
+                    own.iter().collect::<Vec<_>>()
+                );
+            } else {
+                kept += 1;
+                matched += usize::from(own.iter().count() > 0);
+            }
+            // And the shared search gives what the pattern's own search does.
+            let shared = SharedSearch::new([&engine], &haystack, &opts).unwrap();
+            assert_eq!(
+                shared.matches_for(&engine).unwrap().iter().count(),
+                own.iter().count(),
+                "{pattern:?} in {haystack:?}"
+            );
+        }
+        // The test is of something: patterns of each kind.
+        assert!(
+            ruled_out > 500 && kept > 500 && matched > 200,
+            "{ruled_out} {kept} {matched}"
+        );
     }
 }
