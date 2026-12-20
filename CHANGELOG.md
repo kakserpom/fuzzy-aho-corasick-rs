@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-20
+
+### Fixed
+
+- **A match exactly at the threshold no longer depends on the other patterns.** A node's pruning
+  ceiling and a match's similarity test are one inequality computed two ways, and for a match
+  whose similarity equals the threshold rounding could make them disagree: the pattern searched
+  alone lost the match to the ceiling, and found it among longer patterns, whose ceiling is
+  higher. The ceiling now carries a margin for rounding, and the similarity test alone decides.
+  A search may so report matches at the threshold that it used to miss; nothing it reported is
+  lost.
+
 ## [0.8.1] - 2026-12-20
 
 Search results are unchanged.
