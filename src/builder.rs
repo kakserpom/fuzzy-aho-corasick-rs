@@ -1,5 +1,5 @@
 use crate::grapheme::EdgeSkip;
-use crate::structs::{FxHashMap, LimitProfile, NodeLimits, Similarity};
+use crate::structs::{FxHashMap, LimitProfile, NodeLimits, PRUNE_MARGIN, PRUNE_SLACK, Similarity};
 use crate::{
     Edge, FuzzyAhoCorasick, FuzzyLimits, FuzzyPenalties, FuzzyReplacer, MappingTransition, Node,
     Pattern, ProfileId,
@@ -591,9 +591,15 @@ impl FuzzyAhoCorasickBuilder {
             }
         }
         for (i, node) in nodes.iter_mut().enumerate() {
+            // Both coefficients carry a margin for rounding, so the ceiling they give is never
+            // below the penalties of a match its pattern's own similarity test accepts. That test
+            // (`(len - pen) / len * weight >= threshold`) and this ceiling are the same inequality
+            // computed two ways; without the margin a match exactly at the threshold was pruned
+            // or not according to which patterns the node reaches — pruned alone, found among
+            // longer ones.
             let len = reach_len[i] as f32;
-            node.prune_len = len;
-            node.prune_len_over_weight = len / reach_weight[i];
+            node.prune_len = len * PRUNE_MARGIN + PRUNE_SLACK;
+            node.prune_len_over_weight = len / reach_weight[i] * PRUNE_MARGIN;
         }
         // Each node's depth: a parent has the lower index, so one pass in index order settles a
         // trie; the loop only repeats if minimisation merged nodes of different depths.

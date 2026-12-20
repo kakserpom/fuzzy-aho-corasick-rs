@@ -433,3 +433,70 @@ fn a_beam_makes_a_patterns_matches_depend_on_its_neighbours() {
         );
     }
 }
+
+/// A match exactly at the threshold is found alone and among longer patterns alike.
+#[test]
+fn a_match_at_the_threshold_does_not_depend_on_the_neighbours() {
+    let mut rng = Rng(0xB0DE_0000_0000_0003);
+    let alphabet = ["A", "B", "D", "H", "L", "M", "N", "R", "-"];
+    let mut mismatches = Vec::new();
+    let mut at_threshold = 0;
+    for case in 0..4000 {
+        let len = 5 + rng.below(12);
+        let pattern: Vec<&str> = (0..len)
+            .map(|_| alphabet[rng.below(alphabet.len())])
+            .collect();
+        let mut text = pattern.clone();
+        for _ in 0..=rng.below(6) {
+            let at = rng.below(text.len().max(1));
+            match rng.below(3) {
+                0 if text.len() > 2 => {
+                    text.remove(at);
+                }
+                1 => text.insert(at, "X"),
+                _ => text[at] = "Y",
+            }
+        }
+        let (pattern, haystack) = (pattern.concat(), text.concat());
+        let threshold = [0.5f32, 0.6, 0.65, 0.7, 0.75, 0.8][rng.below(6)];
+        let limits = |p: &str| FuzzyLimits::new().edits((p.len().div_ceil(3)).max(3) as u8);
+        let build = |patterns: &[String]| {
+            FuzzyAhoCorasickBuilder::new().build(
+                patterns
+                    .iter()
+                    .map(|p| Pattern::from(p.as_str()).fuzzy(limits(p))),
+            )
+        };
+        let longer = format!("{pattern}{}", "LMNRBDH-A".repeat(1 + rng.below(3)));
+        let heavier = format!("{}Q", &pattern[..pattern.len() - 1]);
+        let alone = build(std::slice::from_ref(&pattern));
+        let together = build(&[pattern.clone(), longer, heavier]);
+        let opts = SearchOptions::new().threshold(threshold);
+        let mine = |engine: &FuzzyAhoCorasick| {
+            by_pattern(&engine.search(&haystack, &opts).unwrap())
+                .remove(&pattern)
+                .unwrap_or_default()
+        };
+        let (a, b) = (mine(&alone), mine(&together));
+        at_threshold += usize::from(
+            a.iter()
+                .chain(&b)
+                .any(|m| (f32::from_bits(m.2) - threshold).abs() < 1e-5),
+        );
+        if a != b {
+            mismatches.push(format!(
+                "case {case}: {pattern:?} in {haystack:?} at {threshold}\n alone={a:?}\n together={b:?}"
+            ));
+        }
+    }
+    assert!(
+        at_threshold > 20,
+        "only {at_threshold} cases at the threshold"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches, first:\n{}",
+        mismatches.len(),
+        mismatches[0]
+    );
+}

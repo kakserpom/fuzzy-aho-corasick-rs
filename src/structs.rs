@@ -375,6 +375,9 @@ pub(crate) struct Node {
     /// `pen <= len - (len / weight) * threshold`. Storing `len` and `len / weight` lets the hot path
     /// evaluate the ceiling as `prune_len - prune_len_over_weight * threshold` — no division, no
     /// per-search allocation — while pruning short-pattern branches far earlier than a global bound.
+    ///
+    /// Both are stored a little loose ([`PRUNE_MARGIN`], [`PRUNE_SLACK`]): the ceiling only saves
+    /// work, and whether a match is at or above the threshold is decided by its similarity alone.
     pub(crate) prune_len: f32,
 
     pub(crate) prune_len_over_weight: f32,
@@ -1228,6 +1231,12 @@ impl std::ops::DerefMut for FuzzyMatches<'_> {
         &mut self.inner
     }
 }
+
+/// Relative margin of a node's pruning ceiling over the bound it is derived from; see
+/// [`Node::prune_len`].
+pub(crate) const PRUNE_MARGIN: f32 = 1.000_01;
+/// Absolute part of the same margin, for a ceiling near zero.
+pub(crate) const PRUNE_SLACK: f32 = 1e-5;
 
 #[cfg(test)]
 mod dense_tests {
