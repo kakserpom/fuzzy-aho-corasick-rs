@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-20
+
+Search results are unchanged.
+
+### Changed
+
+- **`SharedSearch` leaves out the patterns the haystack's letters rule out.** A letter of a pattern
+  that a stretch of the haystack lacks costs at least one edit there: a deletion or the cheapest
+  substitution. A pattern that would cost more than its edit limits or the similarity threshold
+  allow in every stretch it could match is not put in the shared automaton; `matches_for` reports
+  no match for it, as its own search would. On searches shared by automata that have little in
+  common with the haystack a quarter to a third of the patterns go, and with them their states.
+  ASCII haystacks only; any other haystack is searched as before.
+
 ## [0.8.0] - 2026-12-16
 
 Additive: code that compiled against 0.7 compiles against 0.8, and search results are unchanged.
