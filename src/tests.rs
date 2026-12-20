@@ -2496,3 +2496,76 @@ fn multi_char_grapheme_edge_is_not_its_first_char() {
         );
     }
 }
+
+/// The letters bound prunes a state whose patterns need letters the rest of the text lacks —
+/// not one that can still pay for them: a letter deleted at the very end of the text, where no
+/// letter is left at all, and the letters of a pattern among many that the text has none of.
+#[test]
+fn a_letter_the_rest_of_the_text_lacks_is_still_deleted_or_substituted() {
+    let limits = FuzzyLimits::new()
+        .insertions(1)
+        .deletions(1)
+        .substitutions(1)
+        .swaps(1);
+    let engine = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(limits)
+        .build(["ya", "cc"]);
+    let found = engine
+        .search("cyaay", &SearchOptions::new().threshold(0.4))
+        .unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|m| m.pattern.pattern == "ya" && (m.start, m.end) == (4, 5) && m.deletions == 1),
+        "the `y` at the end of the text is `ya` less its last letter"
+    );
+
+    // Each name among the others is matched as it is alone, where the bound has least to go on.
+    let names = [
+        "smirnov",
+        "smirnova",
+        "smith",
+        "schmidt",
+        "johnson",
+        "ivanov",
+        "petrov",
+        "sidorov",
+        "kuznetsov",
+        "popov",
+        "sokolov",
+        "lebedev",
+        "kozlov",
+        "novikov",
+        "morozov",
+        "john",
+    ];
+    let loose = FuzzyLimits::new().edits(3);
+    let all = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(loose.clone())
+        .build(names);
+    for text in [
+        "john smith",
+        "jon smyth",
+        "ivan petrovich sidorow",
+        "smirnof",
+        "x",
+    ] {
+        let opts = SearchOptions::new().threshold(0.6);
+        let together = all.search(text, &opts).unwrap();
+        for name in names {
+            let alone = FuzzyAhoCorasickBuilder::new()
+                .fuzzy(loose.clone())
+                .build([name]);
+            let key = |m: &crate::FuzzyMatch| (m.start, m.end, m.edits, m.similarity.to_bits());
+            let mut own: Vec<_> = alone.search(text, &opts).unwrap().iter().map(key).collect();
+            let mut among: Vec<_> = together
+                .iter()
+                .filter(|m| m.pattern.pattern == name)
+                .map(key)
+                .collect();
+            own.sort_unstable();
+            among.sort_unstable();
+            assert_eq!(among, own, "{name} in {text:?}");
+        }
+    }
+}

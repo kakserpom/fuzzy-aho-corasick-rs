@@ -184,6 +184,15 @@ thread_local! {
     pub(crate) static STATES_EXPANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The letters bound of a fuzzy search (see `search_unsorted_impl`) is computed when the automaton
+/// has no more nodes than this for each grapheme of the text: filling its table takes time in
+/// proportion to the nodes, the search to the text.
+const LETTER_BOUND_NODES_PER_GRAPHEME: usize = 256;
+/// The margins of the letters bound: its costs are taken a little low and the penalties compared
+/// a little high, as the bound and a match's penalties are sums made in different orders.
+const LETTER_BOUND_COST_MARGIN: f32 = 0.9999;
+const LETTER_BOUND_SLACK: f32 = 1e-4;
+
 /// Whether the per-window state-dedup table is worth building, as a compile-time constant.
 ///
 /// This is the hottest structure in the search -- one hash probe per expanded state -- and measured
@@ -267,6 +276,118 @@ macro_rules! trace {
 #[cfg(not(test))]
 macro_rules! trace {
     ($($arg:tt)*) => {};
+}
+
+/// The letters bound of a search: see [`FuzzyAhoCorasick::letter_bound`].
+#[derive(Default)]
+struct LetterBound {
+    /// Per node and column: the most a state there can have spent and still complete a match.
+    slack: Vec<f32>,
+    /// Per position of the text (its length included): the column of the suffix from there.
+    column_of: Vec<u32>,
+    columns: usize,
+}
+
+impl FuzzyAhoCorasick {
+    /// What a state at each node can afford, given the letters the rest of the text lacks: the
+    /// most a pattern completed from the node tolerates at `similarity_threshold`, less what
+    /// its remaining letters absent from the text's suffix cost at least. The columns are the
+    /// distinct sets of letters the suffixes of `text_chars` (single ASCII `char`s) lack.
+    #[inline(never)]
+    fn letter_bound(&self, text_chars: &[char], similarity_threshold: f32) -> LetterBound {
+        let mut column_of: Vec<u32> = Vec::new();
+        let mut slack: Vec<f32> = Vec::new();
+        let mut columns;
+        // The suffixes of the text, from the empty one: a letter is absent from them up to
+        // the column where it first appears (`present_from`), and present from there on.
+        let mut present_from = [u32::MAX; 128];
+        let mut present = 0u128;
+        column_of.resize(text_chars.len() + 1, 0);
+        columns = 1;
+        for (j, &ch) in text_chars.iter().enumerate().rev() {
+            if let Some(first) = present_from.get_mut(ch as usize)
+                && *first == u32::MAX
+            {
+                *first = columns as u32;
+                present |= 1u128 << (ch as u32);
+                columns += 1;
+            }
+            column_of[j] = (columns - 1) as u32;
+        }
+        // What a letter the text has none left of costs at least: deleted, or substituted
+        // for the letter of the text most like it. Worked out for the letters met only, and
+        // a little low, as a bound that is summed in another order than a match's penalties.
+        let mut missing = [f32::NAN; 128];
+        let mut cost_of = |letter: usize| {
+            if missing[letter].is_nan() {
+                let mut least = self.penalties.deletion;
+                let mut others = present & !(1u128 << letter);
+                while others != 0 {
+                    let other = others.trailing_zeros() as u8;
+                    others &= others - 1;
+                    let sim = similarity_of(self.similarity, letter as u8 as char, other as char);
+                    if sim >= self.min_symbol_similarity {
+                        least = least.min(self.penalties.substitution * (1.0 - sim));
+                    }
+                }
+                missing[letter] = least.max(0.0) * LETTER_BOUND_COST_MARGIN;
+            }
+            missing[letter]
+        };
+        slack.resize(self.nodes.len() * columns, f32::NEG_INFINITY);
+        let mut row = vec![0.0f32; columns];
+        // A child has the higher index in a trie, so one pass from the last node settles
+        // it; the loop repeats only where minimisation has merged nodes out of that order.
+        let mut again = true;
+        while again {
+            again = false;
+            for i in (0..self.nodes.len()).rev() {
+                let n = &self.nodes[i];
+                // What the patterns that end here tolerate: the ceiling, per pattern.
+                let own = n
+                    .output
+                    .iter()
+                    .map(|&p| {
+                        let pattern = &self.patterns[p as usize];
+                        let len = pattern.grapheme_len as f32;
+                        (len * crate::structs::PRUNE_MARGIN + crate::structs::PRUNE_SLACK)
+                            - len / pattern.weight
+                                * crate::structs::PRUNE_MARGIN
+                                * similarity_threshold
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max);
+                row.fill(own);
+                for edge in &n.edges {
+                    let letter = edge.first_char as usize;
+                    let child = edge.next() as usize * columns;
+                    let child = &slack[child..child + columns];
+                    let absent_below = present_from
+                        .get(letter)
+                        .map_or(0, |&first| (first as usize).min(columns));
+                    if absent_below > 0 {
+                        let cost = cost_of(letter);
+                        for (best, &below) in row[..absent_below].iter_mut().zip(child) {
+                            *best = best.max(below - cost);
+                        }
+                    }
+                    for (best, &below) in row[absent_below..].iter_mut().zip(&child[absent_below..])
+                    {
+                        *best = best.max(below);
+                    }
+                }
+                let held = &mut slack[i * columns..(i + 1) * columns];
+                if held != row.as_slice() {
+                    held.copy_from_slice(&row);
+                    again |= n.edges.iter().any(|edge| edge.next() as usize <= i);
+                }
+            }
+        }
+        LetterBound {
+            slack,
+            column_of,
+            columns,
+        }
+    }
 }
 
 /// Similarity of a substituted pair, with the exact-match case short-circuited before the table
@@ -1322,10 +1443,46 @@ impl FuzzyAhoCorasick {
                 completable * tolerance * 1.000_01 + 1e-5
             }
         };
+
+        // The letters bound. A letter of a pattern that the rest of the text does not have is
+        // deleted or substituted, whichever way the match goes on (a swap takes two letters of
+        // the text for two of the pattern; an insertion takes none of the pattern's). So a state
+        // at a node, with the text consumed up to `j`, can afford no more than the most a
+        // pattern completed from the node tolerates, less what that pattern's remaining letters
+        // absent from `text[j..]` cost at least. `slack[node * columns + column_of[j]]` is that
+        // amount; the columns are the distinct sets of letters the text's suffixes lack, far
+        // fewer than its positions.
+        //
+        // The table is filled for every search, so it is for the searches it pays for: those
+        // that may make two edits or more and whose longest pattern tolerates two missing
+        // letters, where the states of a start position are hundreds, and whose automaton is
+        // small beside the text. Single-`char` edges and an ASCII text
+        // only (`char_edges`), which also leaves out the mappings, where one grapheme of the
+        // text can take several of the pattern; and not with a beam, as the ceiling is not.
+        let letter_bound = char_edges
+            && prune_at_push
+            && MAX_EDITS_FAST >= 2
+            && max_penalties >= 2.0 * pen.deletion.min(pen.substitution)
+            && trie.len() <= LETTER_BOUND_NODES_PER_GRAPHEME * text_chars.len();
+        let LetterBound {
+            slack,
+            column_of,
+            columns,
+        } = if letter_bound {
+            self.letter_bound(text_chars, similarity_threshold)
+        } else {
+            LetterBound::default()
+        };
+        let affordable = |node: u32, penalties: f32, j: u32| {
+            !letter_bound
+                || penalties
+                    <= slack[node as usize * columns + column_of[j as usize] as usize]
+                        + LETTER_BOUND_SLACK
+        };
+
         let live_at = |node: u32, penalties: f32, j: u32| {
             !prune_at_push || penalties <= ceiling(&trie[node as usize], j)
         };
-
         let mut effective_beam = self.beam_width;
         let mut states_expanded = 0usize;
 
@@ -1450,7 +1607,7 @@ impl FuzzyAhoCorasick {
                 // penalties) — so pruning here cuts the entire subtree. This is tighter than the
                 // global `max_penalties` used for the push guards, and it reuses the node reference
                 // already loaded below, so it costs nothing extra on the hot path.
-                if penalties > ceiling(node_ref, j) {
+                if penalties > ceiling(node_ref, j) || !affordable(node, penalties, j) {
                     continue;
                 }
 

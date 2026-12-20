@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Search results are unchanged.
+
+### Changed
+
+- **A fuzzy search drops the states whose patterns need letters the rest of the text lacks.** A
+  letter of a pattern that the text has none left of is deleted or substituted, whichever way the
+  match goes on; so a state can afford no more than the most a pattern completed from its node
+  tolerates, less what that pattern's remaining letters absent from the rest of the text cost at
+  least. The amounts are worked out per node before the search — for the searches that may make
+  two edits or more over an automaton small beside the text, with single-`char` edges, an ASCII
+  text and no beam. The `fuzzy_levels/edits/3` benchmark is 18% faster; a search of a
+  short name in an automaton of a few hundred name tokens, three edits allowed, about a third.
+
 ## [0.8.2] - 2026-12-20
 
 ### Fixed

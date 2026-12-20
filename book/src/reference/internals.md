@@ -43,6 +43,14 @@ Several mechanisms keep the exponential-looking exploration in check:
   without deletions, which cost more than the tolerance its extra length adds, so near the end of
   the haystack the ceiling is that of a shorter pattern. (Not with mappings, which let several
   pattern graphemes take one of the haystack's.)
+- **The letters bound.** A letter of a pattern that the rest of the haystack has none of is deleted
+  or substituted, whichever way the match goes on. So before the search, for each node and each
+  distinct set of letters the haystack's suffixes lack, the most a state there can have spent is
+  worked out: what a pattern completed from the node tolerates, less what its remaining absent
+  letters cost at least. A state over that amount is dropped when it comes to be expanded. The
+  table takes time in proportion to the automaton, so it is made for searches that may make two
+  edits or more over an automaton small beside the haystack; for single-`char` edges and an ASCII
+  haystack, and not with a beam.
 - **Push-time guards.** A child state is tested against its own node's ceiling before it is
   enqueued, so a state that could only be dropped never reaches the queue or the visited-set. At
   the last edit level, a *dead-end filter* additionally skips pushes whose child node can neither
