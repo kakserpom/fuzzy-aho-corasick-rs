@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-20
+
 Search results are unchanged.
 
 ### Changed
