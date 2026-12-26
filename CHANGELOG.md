@@ -34,6 +34,10 @@ Search results are unchanged.
   and no search read, is gone. Building is 1.1-1.25x faster for it and `SharedSearch` 1.07x; a
   search of an automaton already built is within 1.5% either way, but for a budget of one edit,
   which is 3% slower: reaching a node's edges takes an addition it did not.
+- **The bound's table fills faster.** A position's entry waits for the next one's where an
+  insertion is taken; the positions are now taken four at a time, so that the wait is once in
+  four. An automaton of 300 surnames 1.13x, a long text 1.29x. And `SharedSearch` hashes a
+  pattern's limits as one word, not as five options.
 
   On the name-screening workload of 0.8.4 (Russian names, Cyrillic and transliterated,
   per-pattern limits of three edits and more at threshold 0.6), against 0.8.4: `SharedSearch`

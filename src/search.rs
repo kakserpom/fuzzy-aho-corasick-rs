@@ -382,6 +382,8 @@ impl FuzzyAhoCorasick {
             self.penalties.insertion * BOUND_COST_MARGIN,
             self.penalties.swap * BOUND_COST_MARGIN,
         );
+        // Two, three and four insertions.
+        let insertions = [insertion * 2.0, insertion * 3.0, insertion * 4.0];
         // Per letter of the automaton, what taking it for each grapheme of the text costs
         // (infinity where the two are too unlike to be substituted), and where the text has it.
         let mut taken = vec![0f32; letters.len() * columns];
@@ -440,8 +442,28 @@ impl FuzzyAhoCorasick {
                     }
                 }
             }
+            // An insertion: what the node affords a position on, less one. Each position waits
+            // for the one after it, so they are taken four at a time: the wait is then for one
+            // subtraction and one maximum in four positions, not in each.
             let mut after = row[len];
-            for best in row[..len].iter_mut().rev() {
+            let mut fours = row[..len].rchunks_exact_mut(4);
+            for four in &mut fours {
+                let [a, b, c, d] = *four else { unreachable!() };
+                let after_d = d.max(after - insertion);
+                let after_c = c.max(d - insertion).max(after - insertions[0]);
+                let after_b = b
+                    .max(c - insertion)
+                    .max(d - insertions[0])
+                    .max(after - insertions[1]);
+                let after_a = a
+                    .max(b - insertion)
+                    .max(c - insertions[0])
+                    .max(d - insertions[1])
+                    .max(after - insertions[2]);
+                four.copy_from_slice(&[after_a, after_b, after_c, after_d]);
+                after = after_a;
+            }
+            for best in fours.into_remainder().iter_mut().rev() {
                 after = best.max(after - insertion);
                 *best = after;
             }

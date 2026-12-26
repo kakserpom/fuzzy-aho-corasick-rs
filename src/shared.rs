@@ -13,12 +13,28 @@ use crate::{
 ///
 /// Borrowed from the automaton that holds the pattern, so that telling patterns apart copies
 /// none of them.
-type Key<'a> = (&'a str, u32, Option<[Option<NumEdits>; 5]>);
+///
+/// The limits are packed into a word ([`packed_limits`]): a key is hashed for every pattern of
+/// every automaton, and five options in an option are a dozen words to a hasher.
+type Key<'a> = (&'a str, u32, u64);
+
+/// A pattern's limits as one word: nine bits a limit, the ninth for one that is not set, and all
+/// ones for a pattern with no limits at all.
+fn packed_limits(limits: Option<&FuzzyLimits>) -> u64 {
+    let Some(l) = limits else {
+        return u64::MAX;
+    };
+    [l.insertions, l.deletions, l.substitutions, l.swaps, l.edits]
+        .into_iter()
+        .fold(0, |packed, limit| {
+            packed << 9 | limit.map_or(1 << 8, u64::from)
+        })
+}
 
 /// The matches of the patterns of one text that have one weight and limits.
 struct Variant {
     weight: u32,
-    limits: Option<[Option<NumEdits>; 5]>,
+    limits: u64,
     found: Vec<Found>,
 }
 
@@ -481,9 +497,7 @@ fn pattern_key(
     let key = (
         pattern.pattern.as_str(),
         pattern.weight.to_bits(),
-        limits
-            .as_ref()
-            .map(|l| [l.insertions, l.deletions, l.substitutions, l.swaps, l.edits]),
+        packed_limits(limits.as_ref()),
     );
     Ok((key, limits))
 }

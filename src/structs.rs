@@ -966,6 +966,8 @@ impl FillPlan {
         outputs: &[u32],
         patterns: &[Pattern],
     ) -> Option<Self> {
+        // The letters met, numbered: ASCII in an array, the rest in a map.
+        let mut ascii_letter = [u32::MAX; 128];
         let mut letter_of: FxHashMap<char, u32> = FxHashMap::default();
         let mut letters: Vec<char> = Vec::new();
         let mut plan: Vec<FillNode> = vec![
@@ -984,10 +986,15 @@ impl FillPlan {
                 if edge.next() != next_child {
                     return None;
                 }
-                let letter = *letter_of.entry(edge.first_char).or_insert_with(|| {
+                let slot = match ascii_letter.get_mut(edge.first_char as usize) {
+                    Some(slot) => slot,
+                    None => letter_of.entry(edge.first_char).or_insert(u32::MAX),
+                };
+                if *slot == u32::MAX {
+                    *slot = letters.len() as u32;
                     letters.push(edge.first_char);
-                    (letters.len() - 1) as u32
-                });
+                }
+                let letter = *slot;
                 plan[next_child as usize].letter = letter;
                 next_child += 1;
             }
