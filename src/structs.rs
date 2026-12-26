@@ -47,6 +47,11 @@ impl Similarity {
             }
         }
 
+        // The map only answers pairs the table cannot, so it keeps only those: left empty, as it
+        // is for the default table, a pair outside ASCII is answered without hashing.
+        let mut map = map;
+        map.retain(|&(a, b), _| (a as u32) >= 128 || (b as u32) >= 128);
+        map.shrink_to_fit();
         Self {
             map,
             ascii_table: ascii_table.try_into().expect("built with 128 rows"),
@@ -86,6 +91,8 @@ impl Similarity {
             // Both indices are provably < 128 here, and `ascii_table` is a fixed `[[f32; 128]; 128]`,
             // so the optimizer elides these bounds checks — safe indexing.
             self.ascii_table[a_idx as usize][b_idx as usize]
+        } else if self.map.is_empty() {
+            0.0
         } else {
             *self.map.get(&(a, b)).unwrap_or(&0.0)
         }
@@ -297,6 +304,10 @@ impl Transitions {
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &u32> {
         self.iter().map(|(_, next)| next)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut u32> {
+        self.0.iter_mut().flat_map(|map| map.values_mut())
     }
 
     /// Keep the edges `keep` accepts, and free what the rest held.
@@ -695,6 +706,17 @@ impl Node {
     ///
     /// Answering "possibly" instead would be correct but costs 18% on a Unicode corpus, because the
     /// filter then never prunes there. This keeps the pruning.
+    /// Whether the node has an edge for `ch`. Only correct when every edge of the automaton is a
+    /// single `char` ([`FuzzyAhoCorasick::single_char_edges`]): an ASCII edge is then a single byte,
+    /// so the bitmap answers ASCII exactly, and any other is told by its `char`.
+    #[inline]
+    pub(crate) fn has_edge_char(&self, ch: char) -> bool {
+        if (ch as u32) < 128 {
+            return (self.edge_bits >> ch as u32) & 1 != 0;
+        }
+        self.edges.iter().any(|edge| edge.first_char == ch)
+    }
+
     #[inline]
     pub(crate) fn has_matching_edge_grapheme(&self, g: &str) -> bool {
         let bytes = g.as_bytes();
@@ -887,9 +909,10 @@ pub struct FuzzyAhoCorasick {
     /// score — the paper's "weakest link" bound, so one wildly-dissimilar character can't be hidden
     /// by an otherwise-good long match. Exact matches and explicit mappings are unaffected.
     pub(crate) min_symbol_similarity: f32,
-    /// Whether every edge's grapheme is a single `char`, so that an edge is identified by its first
-    /// `char` alone. False as soon as a pattern has a grapheme of several: `a` followed by a
-    /// combining accent is one grapheme whose first `char` is the `a` of a plain `a` edge.
+    /// Whether every edge's grapheme is a single `char`, so that an edge is identified by its
+    /// `char` alone, and that `char` is never [`MULTI_CHAR`], the one a grapheme of several of the
+    /// text is represented by. False as soon as a pattern has a grapheme of several: `a` followed
+    /// by a combining accent is one grapheme whose first `char` is the `a` of a plain `a` edge.
     pub(crate) single_char_edges: bool,
 }
 

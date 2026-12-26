@@ -340,6 +340,54 @@ impl FuzzyAhoCorasickBuilder {
         }
     }
 
+    /// Renumber the trie's nodes breadth first, each node's children consecutive in the order its
+    /// edges are scanned. The search's edge loops visit every child of a state's node; numbered in
+    /// insertion order, a pattern at a time, the children of a wide node were scattered over the
+    /// whole automaton, and each one cost a cache miss on a large one. A parent still comes before
+    /// its children.
+    fn breadth_first(nodes: Vec<Node>, paths: &mut [Vec<u32>]) -> Vec<Node> {
+        let mut order: Vec<u32> = Vec::with_capacity(nodes.len());
+        order.push(0);
+        let mut i = 0;
+        while i < order.len() {
+            order.extend(nodes[order[i] as usize].transitions.values().copied());
+            i += 1;
+        }
+        debug_assert_eq!(
+            order.len(),
+            nodes.len(),
+            "the trie is a tree before it is compacted"
+        );
+        let mut renumbered = vec![0u32; nodes.len()];
+        for (new, &old) in order.iter().enumerate() {
+            renumbered[old as usize] = new as u32;
+        }
+        let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
+        let mut nodes: Vec<Node> = order
+            .iter()
+            .map(|&old| {
+                slots[old as usize]
+                    .take()
+                    .expect("each node is visited once")
+            })
+            .collect();
+        for node in &mut nodes {
+            for next in node.transitions.values_mut() {
+                *next = renumbered[*next as usize];
+            }
+            #[cfg(debug_assertions)]
+            {
+                node.parent = renumbered[node.parent as usize];
+            }
+        }
+        for path in paths {
+            for node in path {
+                *node = renumbered[*node as usize];
+            }
+        }
+        nodes
+    }
+
     /// Builds an immutable [`FuzzyAhoCorasick`] engine from pattern list.
     ///
     /// ```rust
@@ -411,6 +459,8 @@ impl FuzzyAhoCorasickBuilder {
             nodes[current].weight = nodes[current].weight.max(pattern.weight);
             paths.push(path);
         }
+
+        let mut nodes = Self::breadth_first(nodes, &mut paths);
 
         // build failure links...
         // Whether any node ends with a pattern of its own after at least one failure step, i.e.
@@ -690,10 +740,12 @@ impl FuzzyAhoCorasickBuilder {
         let mut patterns = patterns;
         patterns.shrink_to_fit();
         let edge_skip = EdgeSkip::new(nodes[0].edge_bits);
+        // An edge's `char` is `MULTI_CHAR` for a grapheme of several, and for that `char` itself,
+        // which an edge would then be taken for such a grapheme of the text: neither is allowed.
         let single_char_edges = nodes.iter().all(|node| {
-            node.transitions
+            node.edges
                 .iter()
-                .all(|(grapheme, _)| grapheme.chars().nth(1).is_none())
+                .all(|edge| edge.first_char != crate::structs::MULTI_CHAR)
         });
         FuzzyAhoCorasick {
             single_char_edges,

@@ -26,6 +26,17 @@ Search results are unchanged.
   of three edits and more at threshold 0.6): one automaton of 20k surnames 3.2x faster, one
   automaton per record (each candidate searched) 1.9x, `SharedSearch` over the candidates 1.8x.
   Strict limits on the large automaton, and the crate's benchmarks, are within a few percent.
+- **Text outside ASCII no longer pays a hash lookup per edge.** An edge was looked up by its
+  `char` only on ASCII text; on any other, each transition and each dead-end test hashed the
+  grapheme's `&str`. They now go by the `char` whenever every edge of the automaton is a single
+  one. And a `Similarity` with no pairs outside ASCII (the default) answers such a pair without
+  hashing it.
+- **The bound's table is filled in one pass**, a node's row written in place: the trie is a
+  tree, so the change-tracking loop over it had nothing to converge. Nodes are also numbered
+  breadth first, a node's children side by side, which the edge loops visit in order.
+
+  On the same workload: 1.26x on the 20k-surname automaton, 1.24x per record, 1.07x with
+  `SharedSearch`, 1.13x under strict limits; the crate's benchmarks 2-7% faster.
 
 ### Fixed
 

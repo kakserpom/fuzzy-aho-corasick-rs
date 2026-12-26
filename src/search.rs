@@ -375,48 +375,38 @@ impl FuzzyAhoCorasick {
             }
             *cached
         };
-        let mut slack: Vec<f32> = vec![f32::NEG_INFINITY; self.nodes.len() * columns];
-        let mut row = vec![0.0f32; columns];
-        // A child has the higher index in a trie, so one pass from the last node settles
-        // it; the loop repeats only where minimisation has merged nodes out of that order.
-        let mut again = true;
-        while again {
-            again = false;
-            for i in (0..self.nodes.len()).rev() {
-                let n = &self.nodes[i];
-                // What the patterns that end here tolerate: the ceiling, per pattern.
-                let own = n
-                    .output
-                    .iter()
-                    .map(|&p| {
-                        let pattern = &self.patterns[p as usize];
-                        let len = pattern.grapheme_len as f32;
-                        (len * crate::structs::PRUNE_MARGIN + crate::structs::PRUNE_SLACK)
-                            - len / pattern.weight
-                                * crate::structs::PRUNE_MARGIN
-                                * similarity_threshold
-                    })
-                    .fold(f32::NEG_INFINITY, f32::max);
-                row.fill(own);
-                for edge in &n.edges {
-                    let child = edge.next() as usize * columns;
-                    let child = &slack[child..child + columns];
-                    let absent_below = present_from(edge.first_char);
-                    if absent_below > 0 {
-                        let cost = cost_of(edge.first_char);
-                        for (best, &below) in row[..absent_below].iter_mut().zip(child) {
-                            *best = best.max(below - cost);
-                        }
-                    }
-                    for (best, &below) in row[absent_below..].iter_mut().zip(&child[absent_below..])
-                    {
-                        *best = best.max(below);
+        let mut slack: Vec<f32> = vec![0.0; self.nodes.len() * columns];
+        // A child comes after its parent (the trie is a tree, numbered breadth first), so one
+        // pass from the last node settles every row before its parent reads it.
+        for i in (0..self.nodes.len()).rev() {
+            let n = &self.nodes[i];
+            let (head, below) = slack.split_at_mut((i + 1) * columns);
+            let row = &mut head[i * columns..];
+            // What the patterns that end here tolerate: the ceiling, per pattern.
+            let own = n
+                .output
+                .iter()
+                .map(|&p| {
+                    let pattern = &self.patterns[p as usize];
+                    let len = pattern.grapheme_len as f32;
+                    (len * crate::structs::PRUNE_MARGIN + crate::structs::PRUNE_SLACK)
+                        - len / pattern.weight * crate::structs::PRUNE_MARGIN * similarity_threshold
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
+            row.fill(own);
+            for edge in &n.edges {
+                debug_assert!(edge.next() as usize > i, "a child comes after its parent");
+                let child = (edge.next() as usize - i - 1) * columns;
+                let child = &below[child..child + columns];
+                let absent_below = present_from(edge.first_char);
+                if absent_below > 0 {
+                    let cost = cost_of(edge.first_char);
+                    for (best, &below) in row[..absent_below].iter_mut().zip(child) {
+                        *best = best.max(below - cost);
                     }
                 }
-                let held = &mut slack[i * columns..(i + 1) * columns];
-                if held != row.as_slice() {
-                    held.copy_from_slice(&row);
-                    again |= n.edges.iter().any(|edge| edge.next() as usize <= i);
+                for (best, &below) in row[absent_below..].iter_mut().zip(&child[absent_below..]) {
+                    *best = best.max(below);
                 }
             }
         }
@@ -1315,7 +1305,30 @@ impl FuzzyAhoCorasick {
         // Whether an edge may be looked up by the first `char` of a text grapheme: only when that
         // `char` is the whole grapheme, on both sides. Otherwise the grapheme is looked up whole —
         // `a` with a combining accent is not the `a` it begins with.
-        let char_edges = !MAPPINGS && G::SINGLE_BYTE && self.single_char_edges;
+        let char_edges = !MAPPINGS && self.single_char_edges;
+        // The transition from `node` on the text's grapheme at `idx`, and whether there is one:
+        // by its `char` where that is exact (`char_edges`), sparing the multi-byte graphemes of a
+        // text outside ASCII a hash lookup of their `&str` each.
+        macro_rules! transition {
+            ($node:expr, $idx:expr) => {{
+                let idx: usize = $idx;
+                if char_edges {
+                    $node.find_transition_char_no_mappings(text_chars[idx])
+                } else {
+                    graphemes.gs_find_transition($node, idx, text_chars[idx])
+                }
+            }};
+        }
+        macro_rules! has_edge {
+            ($node:expr, $idx:expr) => {{
+                let idx: usize = $idx;
+                if char_edges {
+                    $node.has_edge_char(text_chars[idx])
+                } else {
+                    $node.has_matching_edge_grapheme(graphemes.gs_text(idx))
+                }
+            }};
+        }
 
         // 2-gram window skip for 1-edit search: precompute bitmaps of root edge chars
         // (first chars) and root children's edge chars (second chars). A window can only
@@ -1429,8 +1442,7 @@ impl FuzzyAhoCorasick {
                 if j >= text_len {
                     return;
                 }
-                let ch = text_chars[j as usize];
-                let Some(next) = graphemes.gs_find_transition(n, j as usize, ch) else {
+                let Some(next) = transition!(n, j as usize) else {
                     return;
                 };
                 node = next;
@@ -1789,7 +1801,6 @@ impl FuzzyAhoCorasick {
                         // `next_ch_opt` because that one is the swap's `char` while the filters need the
                         // whole grapheme -- and because a closure capturing `graphemes` and `j` measured
                         // 17% slower in this loop than one capturing nothing.
-                        let next_gs = next_ch_opt.map(|_| graphemes.gs_text((j + 1) as usize));
                         // Whether anything has been aligned yet, i.e. the engine's original
                         // `matched_start != matched_end || matched_start != j` with `matched_start`
                         // replaced by this window's `start`. See the window loop for why that field is
@@ -1800,11 +1811,7 @@ impl FuzzyAhoCorasick {
                         // to the char-based edge scan, skipping `&str` creation and byte-length check.
                         // When every edge and every text grapheme is a single `char`, the first `char`
                         // identifies the edge, so the scan can skip the single-byte check too.
-                        let exact_next = if char_edges {
-                            node_ref.find_transition_char_no_mappings(current_ch)
-                        } else {
-                            graphemes.gs_find_transition(node_ref, j as usize, current_ch)
-                        };
+                        let exact_next = transition!(node_ref, j as usize);
                         if let Some(next_node) = exact_next {
                             trace!(
                                 "  match   {:>8} ─ok→ node={}  sim=1.00",
@@ -1867,8 +1874,8 @@ impl FuzzyAhoCorasick {
                                 if last_sub {
                                     let child = &trie[next_node as usize];
                                     if child.output.is_empty()
-                                        && next_gs
-                                            .is_none_or(|g| !child.has_matching_edge_grapheme(g))
+                                        && (next_ch_opt.is_none()
+                                            || !has_edge!(child, (j + 1) as usize))
                                     {
                                         continue;
                                     }
@@ -1918,21 +1925,16 @@ impl FuzzyAhoCorasick {
                                             );
                                         }
                                         if j + 1 < text_len {
-                                            let ch2 = text_chars[(j + 1) as usize];
-                                            if let Some(grand) = graphemes.gs_find_transition(
-                                                child,
-                                                (j + 1) as usize,
-                                                ch2,
-                                            ) {
+                                            if let Some(grand) =
+                                                transition!(child, (j + 1) as usize)
+                                            {
                                                 // The walk's own dead-end test, so a chain dropped
                                                 // here is one the walk would have walked to no effect.
                                                 // Pruning stays with the walk: a grandchild that is
                                                 // pruned but ends a pattern still reports.
                                                 let gnode = &trie[grand as usize];
                                                 let continues = j + 2 < text_len
-                                                    && gnode.has_matching_edge_grapheme(
-                                                        graphemes.gs_text((j + 2) as usize),
-                                                    );
+                                                    && has_edge!(gnode, (j + 2) as usize);
                                                 if !gnode.output.is_empty() || continues {
                                                     walk_saturated(
                                                         &mut best,
@@ -2110,7 +2112,8 @@ impl FuzzyAhoCorasick {
                             }
                             && !(last_ins
                                 && output.is_empty()
-                                && next_gs.is_none_or(|g| !node_ref.has_matching_edge_grapheme(g)))
+                                && (next_ch_opt.is_none()
+                                    || !has_edge!(node_ref, (j + 1) as usize)))
                         {
                             #[cfg(debug_assertions)]
                             let mut notes = notes.clone();
@@ -2174,14 +2177,12 @@ impl FuzzyAhoCorasick {
                         } else {
                             None
                         };
-                        let current_gs = current_ch_opt.map(|_| graphemes.gs_text(j as usize));
                         for edge in edges {
                             let next_node2 = edge.next();
                             if last_del {
                                 let child = &self.nodes[next_node2 as usize];
                                 if child.output.is_empty()
-                                    && current_gs
-                                        .is_none_or(|g| !child.has_matching_edge_grapheme(g))
+                                    && (current_ch_opt.is_none() || !has_edge!(child, j as usize))
                                 {
                                     continue;
                                 }
@@ -2227,15 +2228,10 @@ impl FuzzyAhoCorasick {
                                         );
                                     }
                                     if j < text_len {
-                                        let ch2 = text_chars[j as usize];
-                                        if let Some(grand) =
-                                            graphemes.gs_find_transition(child, j as usize, ch2)
-                                        {
+                                        if let Some(grand) = transition!(child, j as usize) {
                                             let gnode = &trie[grand as usize];
                                             let continues = j + 1 < text_len
-                                                && gnode.has_matching_edge_grapheme(
-                                                    graphemes.gs_text((j + 1) as usize),
-                                                );
+                                                && has_edge!(gnode, (j + 1) as usize);
                                             if !gnode.output.is_empty() || continues {
                                                 walk_saturated(
                                                     &mut best,
