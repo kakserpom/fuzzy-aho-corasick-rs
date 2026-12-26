@@ -37,6 +37,20 @@ Search results are unchanged.
 
   On the same workload: 1.26x on the 20k-surname automaton, 1.24x per record, 1.07x with
   `SharedSearch`, 1.13x under strict limits; the crate's benchmarks 2-7% faster.
+- **Building is about 1.5x faster**, which `SharedSearch::new` does for every haystack. The
+  trie is built without a hash map and an owned `String` per edge: graphemes are interned once,
+  and the children found through one map for the whole trie. The edges keep their order exactly,
+  and with it which of several equally good alignments a search reports. A finished node keeps a
+  map only for the graphemes a `char` does not tell apart (of several `char`s); the rest,
+  Cyrillic included, are looked up among its edges, and an automaton of Russian names now carries
+  no map at all.
+- **The bound's table is filled from a compact copy of the trie**, made the first time one is
+  filled: per node its first child, the letter into it and its patterns' ceiling, side by side,
+  instead of the nodes and their scattered edge lists. 1.12x on the 20k-surname automaton.
+
+  `SharedSearch` 1.14x on the workload above. The crate's benchmarks move by up to 3% either way
+  between builds of the same search code: that is code placement, not work (forcing 64-byte
+  alignment on both sides evens them out).
 
 ### Fixed
 

@@ -317,7 +317,7 @@ impl FuzzyAhoCorasick {
     /// which the `char` does not tell apart, so it is taken to be present everywhere and to cost
     /// nothing: the bound stays a bound, only a looser one.
     #[inline(never)]
-    fn letter_bound(&self, text_chars: &[char], similarity_threshold: f32) -> LetterBound {
+    fn letter_bound(&self, text_chars: &[char], similarity_threshold: f32) -> Option<LetterBound> {
         use crate::structs::MULTI_CHAR;
         let mut column_of: Vec<u32> = vec![0; text_chars.len() + 1];
         // The suffixes of the text, from the empty one: a letter is absent from them up to the
@@ -375,46 +375,58 @@ impl FuzzyAhoCorasick {
             }
             *cached
         };
+        let plan = self
+            .fill_plan
+            .get_or_init(|| crate::structs::FillPlan::new(&self.nodes, &self.patterns))
+            .as_ref()?;
+        // Per letter of the automaton: the columns it is absent from, and what it costs there.
+        // On the stack for the usual few dozen letters, as the table of a small automaton is
+        // filled for every search.
+        let mut cost = |letter: char| {
+            let absent_below = present_from(letter);
+            let cost = if absent_below > 0 {
+                cost_of(letter)
+            } else {
+                0.0
+            };
+            (absent_below, cost)
+        };
+        let mut few = [(0usize, 0.0f32); 64];
+        let many: Vec<(usize, f32)>;
+        let letter_cost: &[(usize, f32)] = if plan.letters.len() <= few.len() {
+            for (slot, &letter) in few.iter_mut().zip(plan.letters.iter()) {
+                *slot = cost(letter);
+            }
+            &few[..plan.letters.len()]
+        } else {
+            many = plan.letters.iter().map(|&letter| cost(letter)).collect();
+            &many
+        };
         let mut slack: Vec<f32> = vec![0.0; self.nodes.len() * columns];
-        // A child comes after its parent (the trie is a tree, numbered breadth first), so one
-        // pass from the last node settles every row before its parent reads it.
+        // A child comes after its parent, so one pass from the last node settles every row before
+        // its parent reads it.
         for i in (0..self.nodes.len()).rev() {
-            let n = &self.nodes[i];
+            let node = plan.nodes[i];
+            let children = node.first_child as usize..plan.nodes[i + 1].first_child as usize;
             let (head, below) = slack.split_at_mut((i + 1) * columns);
             let row = &mut head[i * columns..];
-            // What the patterns that end here tolerate: the ceiling, per pattern.
-            let own = n
-                .output
-                .iter()
-                .map(|&p| {
-                    let pattern = &self.patterns[p as usize];
-                    let len = pattern.grapheme_len as f32;
-                    (len * crate::structs::PRUNE_MARGIN + crate::structs::PRUNE_SLACK)
-                        - len / pattern.weight * crate::structs::PRUNE_MARGIN * similarity_threshold
-                })
-                .fold(f32::NEG_INFINITY, f32::max);
-            row.fill(own);
-            for edge in &n.edges {
-                debug_assert!(edge.next() as usize > i, "a child comes after its parent");
-                let child = (edge.next() as usize - i - 1) * columns;
+            // What the patterns that end here tolerate: their ceiling.
+            row.fill(node.own_len - node.own_over_weight * similarity_threshold);
+            for c in children {
+                let (absent_below, cost) = letter_cost[plan.nodes[c].letter as usize];
+                let child = (c - i - 1) * columns;
                 let child = &below[child..child + columns];
-                let absent_below = present_from(edge.first_char);
-                if absent_below > 0 {
-                    let cost = cost_of(edge.first_char);
-                    for (best, &below) in row[..absent_below].iter_mut().zip(child) {
-                        *best = best.max(below - cost);
-                    }
-                }
-                for (best, &below) in row[absent_below..].iter_mut().zip(&child[absent_below..]) {
-                    *best = best.max(below);
+                for (k, (best, &below)) in row.iter_mut().zip(child).enumerate() {
+                    let cost = if k < absent_below { cost } else { 0.0 };
+                    *best = best.max(below - cost);
                 }
             }
         }
-        LetterBound {
+        Some(LetterBound {
             slack,
             column_of,
             columns,
-        }
+        })
     }
 }
 
@@ -1533,7 +1545,7 @@ impl FuzzyAhoCorasick {
         // Whether filling the table is still to be decided.
         let mut bound_pending = can_bound && bound_cells <= LETTER_BOUND_MAX_CELLS;
         if bound_pending && trie.len() <= LETTER_BOUND_NODES_PER_GRAPHEME * text_chars.len() {
-            bound = Some(self.letter_bound(text_chars, similarity_threshold));
+            bound = self.letter_bound(text_chars, similarity_threshold);
             bound_pending = false;
         }
         // The windows searched so far without the table, and the states they queued.
@@ -1584,7 +1596,7 @@ impl FuzzyAhoCorasick {
                 let windows_left = text_chars.len() - start;
                 let projected = unbounded_states / unbounded_windows * windows_left;
                 if projected.saturating_mul(LETTER_BOUND_STATES_PER_CELL) >= bound_cells {
-                    bound = Some(self.letter_bound(text_chars, similarity_threshold));
+                    bound = self.letter_bound(text_chars, similarity_threshold);
                     bound_pending = false;
                 }
             }
@@ -1648,7 +1660,7 @@ impl FuzzyAhoCorasick {
                 let mut q_idx = 0;
                 while q_idx < queue.len() {
                     if limits_path && q_idx >= restart_at {
-                        bound = Some(self.letter_bound(text_chars, similarity_threshold));
+                        bound = self.letter_bound(text_chars, similarity_threshold);
                         bound_pending = false;
                         restart_at = usize::MAX;
                         continue 'attempt;

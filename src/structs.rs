@@ -206,6 +206,19 @@ pub(crate) fn grapheme_char(grapheme: &str) -> char {
     }
 }
 
+/// The `char` a grapheme is told apart from every other by, among the edges: itself if it is a
+/// single one other than [`MULTI_CHAR`]. `None` for a grapheme of several `char`s, for
+/// [`MULTI_CHAR`] itself and for the empty grapheme, which a node keeps in its
+/// [`Node::transitions`] instead.
+#[inline]
+pub(crate) fn told_by_char(grapheme: &str) -> Option<char> {
+    let mut chars = grapheme.chars();
+    match (chars.next(), chars.next()) {
+        (Some(only), None) if only != MULTI_CHAR => Some(only),
+        _ => None,
+    }
+}
+
 /// A single outgoing edge, materialised once after the trie is built. Duplicates the information
 /// in [`Node::transitions`] but in a flat, `Copy`, iteration-friendly layout: the substitution and
 /// deletion scans walk every edge of a node on the hot path, and this avoids re-decoding the
@@ -275,8 +288,9 @@ pub(crate) struct MappingTransition {
 /// Field order is deliberate: the hot-path fields (`edges`, `output`, prune
 /// coefficients) are placed first so they share a single L1 cache line.
 /// A node's outgoing edges keyed by grapheme (see [`Node::transitions`]): a hash map behind one
-/// pointer, absent while empty. The finished automaton keeps only multi-byte edges here, so almost
-/// every node has none, and an inline map would cost each of them 32 bytes.
+/// pointer, absent while empty. Only the edges an edge's `char` does not tell apart are kept here
+/// ([`told_by_char`]), so almost every node has none, and an inline map would cost each of them
+/// 32 bytes.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Transitions(Option<Box<FxHashMap<String, u32>>>);
 
@@ -298,27 +312,9 @@ impl Transitions {
     }
 
     /// The edges, in the map's iteration order.
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &u32)> {
         self.0.iter().flat_map(|map| map.iter())
-    }
-
-    pub(crate) fn values(&self) -> impl Iterator<Item = &u32> {
-        self.iter().map(|(_, next)| next)
-    }
-
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut u32> {
-        self.0.iter_mut().flat_map(|map| map.values_mut())
-    }
-
-    /// Keep the edges `keep` accepts, and free what the rest held.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        if let Some(map) = self.0.as_mut() {
-            map.retain(|grapheme, _| keep(grapheme));
-            map.shrink_to_fit();
-            if map.is_empty() {
-                self.0 = None;
-            }
-        }
     }
 
     #[cfg(test)]
@@ -422,9 +418,9 @@ pub(crate) struct Node {
     pub(crate) depth: u32,
 
     // ---- cold fields (second cache line) ----
-    /// Outgoing edges keyed by the next grapheme. Holds every edge while the trie is built; the
-    /// finished automaton keeps only the multi-byte ones, the only ones the search looks up here
-    /// (single-byte edges are resolved from `edges` / `edge_bits`).
+    /// The outgoing edges an edge's `char` does not tell apart, keyed by grapheme: those of
+    /// several `char`s, of [`MULTI_CHAR`] and of the empty grapheme ([`told_by_char`]). Any other
+    /// is looked up among `edges` (and `edge_bits`) by its `char`.
     pub(crate) transitions: Transitions,
 
     /// Index of the parent state – only present in *debug* builds to make
@@ -684,7 +680,16 @@ impl Node {
             }
             return None;
         }
-        self.transitions.get(grapheme)
+        match told_by_char(grapheme) {
+            // Not ASCII, so an edge of this `char` is of this grapheme: one of several `char`s
+            // has `MULTI_CHAR`, the empty one `\0`.
+            Some(ch) => self
+                .edges
+                .iter()
+                .find(|edge| edge.first_char == ch)
+                .map(|edge| edge.next()),
+            None => self.transitions.get(grapheme),
+        }
     }
 
     /// Whether any outgoing edge starts with the grapheme `g` -- the exact answer, for a grapheme
@@ -723,7 +728,10 @@ impl Node {
         if bytes.len() == 1 {
             return (self.edge_bits >> bytes[0]) & 1 != 0;
         }
-        self.transitions.contains_key(g)
+        match told_by_char(g) {
+            Some(ch) => self.edges.iter().any(|edge| edge.first_char == ch),
+            None => self.transitions.contains_key(g),
+        }
     }
 
     /// Bitmap of this node's single-byte (ASCII) edge chars, precomputed at build time. Used by the
@@ -855,6 +863,85 @@ pub(crate) struct LimitProfile {
 
 /// A compiled, immutable fuzzy Aho–Corasick automaton.
 ///
+/// The trie as the letters bound's table is filled from it: per node, what the fill reads of it,
+/// side by side in one array instead of spread over the nodes and their edge lists.
+///
+/// The nodes are numbered breadth first, so the children of node `i` are the nodes
+/// `nodes[i].first_child..nodes[i + 1].first_child`, and the fill, which goes from the last node
+/// to the first, reads both arrays front to back in reverse.
+#[derive(Clone)]
+pub(crate) struct FillPlan {
+    /// One per node, and one past the last for its `first_child`.
+    pub(crate) nodes: Box<[FillNode]>,
+    /// The distinct letters of the edges ([`Edge::first_char`]), indexed by [`FillNode::letter`].
+    pub(crate) letters: Box<[char]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FillNode {
+    /// The node's first child; its last is the one before the next node's first.
+    pub(crate) first_child: u32,
+    /// The letter of the edge into the node, an index into [`FillPlan::letters`].
+    pub(crate) letter: u32,
+    /// The ceiling of the patterns that end at the node is `own_len - own_over_weight *
+    /// threshold` (`NEG_INFINITY` where none does): the largest `len` with the smallest
+    /// `len / weight`, so exactly that of the one pattern that usually ends there, and above that
+    /// of each of several.
+    pub(crate) own_len: f32,
+    pub(crate) own_over_weight: f32,
+}
+
+impl FillPlan {
+    /// `None` if the children of some node are not numbered consecutively after those of the
+    /// node before it, which the builder's breadth-first numbering guarantees.
+    pub(crate) fn new(nodes: &[Node], patterns: &[Pattern]) -> Option<Self> {
+        let mut letter_of: FxHashMap<char, u32> = FxHashMap::default();
+        let mut letters: Vec<char> = Vec::new();
+        let mut plan: Vec<FillNode> = vec![
+            FillNode {
+                first_child: 0,
+                letter: 0,
+                own_len: f32::NEG_INFINITY,
+                own_over_weight: 0.0,
+            };
+            nodes.len() + 1
+        ];
+        let mut next_child = 1u32;
+        for (i, node) in nodes.iter().enumerate() {
+            plan[i].first_child = next_child;
+            for edge in &node.edges {
+                if edge.next() != next_child {
+                    return None;
+                }
+                let letter = *letter_of.entry(edge.first_char).or_insert_with(|| {
+                    letters.push(edge.first_char);
+                    (letters.len() - 1) as u32
+                });
+                plan[next_child as usize].letter = letter;
+                next_child += 1;
+            }
+            for &p in &node.output {
+                let pattern = &patterns[p as usize];
+                let len = pattern.grapheme_len as f32;
+                let own = &mut plan[i];
+                if own.own_len == f32::NEG_INFINITY {
+                    own.own_over_weight = f32::INFINITY;
+                }
+                own.own_len = own.own_len.max(len * PRUNE_MARGIN + PRUNE_SLACK);
+                own.own_over_weight = own.own_over_weight.min(len / pattern.weight * PRUNE_MARGIN);
+            }
+        }
+        if next_child as usize != nodes.len() {
+            return None;
+        }
+        plan[nodes.len()].first_child = next_child;
+        Some(Self {
+            nodes: plan.into_boxed_slice(),
+            letters: letters.into_boxed_slice(),
+        })
+    }
+}
+
 /// Built once from a set of [`Pattern`]s via [`FuzzyAhoCorasickBuilder`](crate::FuzzyAhoCorasickBuilder),
 /// then queried repeatedly and shared across threads. Searching is driven by
 /// [`SearchOptions`](crate::SearchOptions); see [`search`](crate::FuzzyAhoCorasick::search) and the
@@ -894,6 +981,9 @@ pub struct FuzzyAhoCorasick {
     /// chain for suffix patterns entirely. Hoisted out of the haystack loop, so it costs one
     /// perfectly-predicted test per position rather than a node load.
     pub(crate) has_suffix_patterns: bool,
+    /// The trie laid out for filling the letters bound's table (see [`FillPlan`]), made the first
+    /// time a search fills one, so that an automaton which never does carries none.
+    pub(crate) fill_plan: std::sync::OnceLock<Option<FillPlan>>,
     /// Multi-character mapping transitions, keyed by the node they apply from. Stored out-of-line
     /// (rather than on every `Node`) so the common no-mapping path keeps `Node` compact and pays
     /// only a single `is_empty()` check. Empty unless mappings were configured.

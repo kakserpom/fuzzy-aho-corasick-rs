@@ -4,7 +4,6 @@ use crate::{
     Edge, FuzzyAhoCorasick, FuzzyLimits, FuzzyPenalties, FuzzyReplacer, MappingTransition, Node,
     Pattern, ProfileId,
 };
-use std::collections::VecDeque;
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -340,54 +339,6 @@ impl FuzzyAhoCorasickBuilder {
         }
     }
 
-    /// Renumber the trie's nodes breadth first, each node's children consecutive in the order its
-    /// edges are scanned. The search's edge loops visit every child of a state's node; numbered in
-    /// insertion order, a pattern at a time, the children of a wide node were scattered over the
-    /// whole automaton, and each one cost a cache miss on a large one. A parent still comes before
-    /// its children.
-    fn breadth_first(nodes: Vec<Node>, paths: &mut [Vec<u32>]) -> Vec<Node> {
-        let mut order: Vec<u32> = Vec::with_capacity(nodes.len());
-        order.push(0);
-        let mut i = 0;
-        while i < order.len() {
-            order.extend(nodes[order[i] as usize].transitions.values().copied());
-            i += 1;
-        }
-        debug_assert_eq!(
-            order.len(),
-            nodes.len(),
-            "the trie is a tree before it is compacted"
-        );
-        let mut renumbered = vec![0u32; nodes.len()];
-        for (new, &old) in order.iter().enumerate() {
-            renumbered[old as usize] = new as u32;
-        }
-        let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
-        let mut nodes: Vec<Node> = order
-            .iter()
-            .map(|&old| {
-                slots[old as usize]
-                    .take()
-                    .expect("each node is visited once")
-            })
-            .collect();
-        for node in &mut nodes {
-            for next in node.transitions.values_mut() {
-                *next = renumbered[*next as usize];
-            }
-            #[cfg(debug_assertions)]
-            {
-                node.parent = renumbered[node.parent as usize];
-            }
-        }
-        for path in paths {
-            for node in path {
-                *node = renumbered[*node as usize];
-            }
-        }
-        nodes
-    }
-
     /// Builds an immutable [`FuzzyAhoCorasick`] engine from pattern list.
     ///
     /// ```rust
@@ -410,89 +361,182 @@ impl FuzzyAhoCorasickBuilder {
             diacritics: self.fold_diacritics,
         };
 
-        let mut nodes = vec![Node::new(
-            #[cfg(debug_assertions)]
-            0,
-            #[cfg(debug_assertions)]
-            None,
-        )];
-
+        // The trie, as it is first built: node `0` is the root, the others numbered in the order
+        // they are made, a pattern at a time. Each is known by its parent and the grapheme of the
+        // edge into it, interned, and a node's child on a grapheme is looked up in one map for all
+        // of them -- a map per node, keyed by an owned `String` per edge, was most of what a build
+        // cost.
+        let mut graphemes: Vec<String> = Vec::new();
+        let mut interned: FxHashMap<String, u32> = FxHashMap::default();
+        let mut child_of: FxHashMap<u64, u32> = FxHashMap::default();
+        let key = |node: u32, grapheme: u32| u64::from(node) << 32 | u64::from(grapheme);
+        let mut parent: Vec<u32> = vec![0];
+        let mut edge_grapheme: Vec<u32> = vec![0];
+        let mut weight: Vec<f32> = vec![0.0];
         // Each pattern's path through the trie (the nodes below the root), which the per-profile
-        // edit budgets are folded along once the trie is complete.
+        // edit budgets are folded along once the trie is complete, and the node it ends at.
         let mut paths: Vec<Vec<u32>> = Vec::with_capacity(patterns.len());
-
-        for (i, pattern) in patterns.iter().enumerate() {
-            let mut current: usize = 0;
-            let word_iter: Vec<String> =
-                UnicodeSegmentation::graphemes(pattern.pattern.as_str(), true)
-                    .map(|g| folding.fold(g).into_owned())
-                    .collect();
-
-            let mut path = Vec::with_capacity(word_iter.len());
-            for (j, grapheme) in word_iter.iter().enumerate() {
-                let next = if let Some(next_index) = nodes[current].transitions.get(grapheme) {
-                    next_index as usize
+        let mut split: Vec<&str> = Vec::new();
+        for pattern in &patterns {
+            split.clear();
+            split.extend(UnicodeSegmentation::graphemes(
+                pattern.pattern.as_str(),
+                true,
+            ));
+            let len = split.len();
+            let mut path = Vec::with_capacity(len);
+            let mut current = 0u32;
+            for (j, &grapheme) in split.iter().enumerate() {
+                let folded = folding.fold(grapheme);
+                let g = if let Some(&g) = interned.get(folded.as_ref()) {
+                    g
                 } else {
-                    let new_index = nodes.len();
-                    nodes[current]
-                        .transitions
-                        .insert(grapheme.clone(), new_index as u32);
-                    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-                    let parent = current as u32;
-                    nodes.push(Node::new(
-                        #[cfg(debug_assertions)]
-                        parent,
-                        #[cfg(debug_assertions)]
-                        Some(grapheme),
-                    ));
-                    new_index
+                    let g = graphemes.len() as u32;
+                    graphemes.push(folded.clone().into_owned());
+                    interned.insert(folded.into_owned(), g);
+                    g
                 };
-
-                path.push(next as u32);
-                current = next;
-
-                let updated_weight = Self::pmf(pattern.weight, word_iter.len(), j + 1);
-                nodes[current].weight = nodes[current].weight.max(updated_weight);
+                current = *child_of.entry(key(current, g)).or_insert_with(|| {
+                    parent.push(current);
+                    edge_grapheme.push(g);
+                    weight.push(0.0);
+                    (parent.len() - 1) as u32
+                });
+                path.push(current);
+                let updated_weight = Self::pmf(pattern.weight, len, j + 1);
+                weight[current as usize] = weight[current as usize].max(updated_weight);
             }
-
-            nodes[current].output.push(i as u32);
-            nodes[current].weight = nodes[current].weight.max(pattern.weight);
+            weight[current as usize] = weight[current as usize].max(pattern.weight);
             paths.push(path);
         }
+        let node_count = parent.len();
 
-        let mut nodes = Self::breadth_first(nodes, &mut paths);
+        // A node's edges, in the order the search scans them: the order the per-node map they
+        // were once kept in iterated them, which decides which of several equally good alignments
+        // a search reports. That order is a hash map's, given only its keys and the order they
+        // were inserted in -- the node's children in the order they were made -- so a map is
+        // filled the same way to tell it, for the nodes with more than one child.
+        let mut first_child: Vec<u32> = vec![0; node_count + 1];
+        for &p in &parent[1..] {
+            first_child[p as usize + 1] += 1;
+        }
+        for i in 0..node_count {
+            first_child[i + 1] += first_child[i];
+        }
+        let mut children: Vec<u32> = vec![0; node_count - 1];
+        let mut filled: Vec<u32> = first_child[..node_count].to_vec();
+        for (child, &p) in parent.iter().enumerate().skip(1) {
+            children[filled[p as usize] as usize] = child as u32;
+            filled[p as usize] += 1;
+        }
+        drop(filled);
+        for node in 0..node_count {
+            let range = first_child[node] as usize..first_child[node + 1] as usize;
+            if range.len() > 1 {
+                let mut order: FxHashMap<&str, u32> = FxHashMap::default();
+                for &child in &children[range.clone()] {
+                    order.insert(&graphemes[edge_grapheme[child as usize] as usize], child);
+                }
+                for (slot, (_, &child)) in children[range].iter_mut().zip(order.iter()) {
+                    *slot = child;
+                }
+            }
+        }
+
+        // Renumber the nodes breadth first, each node's children consecutive in that order. The
+        // search's edge loops visit every child of a state's node, and numbered a pattern at a
+        // time the children of a wide node were scattered over the whole automaton. A parent
+        // still comes before its children, and `FillPlan` relies on the children of consecutive
+        // nodes being consecutive.
+        let mut order: Vec<u32> = Vec::with_capacity(node_count);
+        order.push(0);
+        let mut i = 0;
+        while i < order.len() {
+            let node = order[i] as usize;
+            order.extend_from_slice(
+                &children[first_child[node] as usize..first_child[node + 1] as usize],
+            );
+            i += 1;
+        }
+        drop(children);
+        let mut renumbered = vec![0u32; node_count];
+        for (new, &old) in order.iter().enumerate() {
+            renumbered[old as usize] = new as u32;
+        }
+        for path in &mut paths {
+            for node in path {
+                *node = renumbered[*node as usize];
+            }
+        }
+        // In the new numbering the children of node `i` are `child_start[i]..child_start[i + 1]`.
+        let mut child_start: Vec<u32> = Vec::with_capacity(node_count + 1);
+        let mut next_child = 1u32;
+        for &old in &order {
+            child_start.push(next_child);
+            next_child += first_child[old as usize + 1] - first_child[old as usize];
+        }
+        child_start.push(next_child);
+        drop(first_child);
+        let edge_grapheme: Vec<u32> = order
+            .iter()
+            .map(|&old| edge_grapheme[old as usize])
+            .collect();
+        let weight: Vec<f32> = order.iter().map(|&old| weight[old as usize]).collect();
+        #[cfg(debug_assertions)]
+        let parent: Vec<u32> = order
+            .iter()
+            .map(|&old| renumbered[parent[old as usize] as usize])
+            .collect();
+        #[cfg(not(debug_assertions))]
+        drop(parent);
+        let child_of: FxHashMap<u64, u32> = child_of
+            .into_iter()
+            .map(|(k, child)| {
+                let node = renumbered[(k >> 32) as usize];
+                (key(node, k as u32), renumbered[child as usize])
+            })
+            .collect();
+        drop(order);
+        drop(renumbered);
+        let children_of = |node: usize| child_start[node] as usize..child_start[node + 1] as usize;
+
+        #[cfg(debug_assertions)]
+        let mut nodes: Vec<Node> = (0..node_count)
+            .map(|i| {
+                Node::new(
+                    parent[i],
+                    (i > 0).then(|| graphemes[edge_grapheme[i] as usize].as_str()),
+                )
+            })
+            .collect();
+        #[cfg(not(debug_assertions))]
+        let mut nodes: Vec<Node> = (0..node_count).map(|_| Node::new()).collect();
+        for (node, &w) in nodes.iter_mut().zip(&weight) {
+            node.weight = w;
+        }
+        drop(weight);
+        for (i, path) in paths.iter().enumerate() {
+            nodes[path.last().map_or(0, |&n| n as usize)]
+                .output
+                .push(i as u32);
+        }
 
         // build failure links...
         // Whether any node ends with a pattern of its own after at least one failure step, i.e.
-        // whether some pattern is a proper suffix of another. Tracked here because the walk below
-        // already visits nodes in increasing depth, and a failure target is always shallower than
-        // the node pointing at it -- so `inherits[fallback]` is settled by the time it is needed.
-        let mut inherits = vec![false; nodes.len()];
+        // whether some pattern is a proper suffix of another. The walk below visits nodes in
+        // increasing depth (their numbering), and a failure target is always shallower than the
+        // node pointing at it -- so `inherits[fallback]` is settled by the time it is needed.
+        let mut inherits = vec![false; node_count];
         let mut has_suffix_patterns = false;
-
-        let mut queue: VecDeque<u32> = VecDeque::new();
-        let root_children: Vec<u32> = nodes[0].transitions.values().copied().collect();
-        for child in root_children {
-            nodes[child as usize].fail = 0;
-            queue.push_back(child);
-        }
-
-        while let Some(current_u32) = queue.pop_front() {
-            let current = current_u32 as usize;
-            let transitions: Vec<(String, u32)> = nodes[current]
-                .transitions
-                .iter()
-                .map(|(g, &n)| (g.clone(), n))
-                .collect();
-
-            for (g, next) in transitions {
+        for current in 1..node_count {
+            for next in children_of(current) {
+                let g = edge_grapheme[next];
                 let mut fail = nodes[current].fail;
-                while fail != 0 && !nodes[fail as usize].transitions.contains_key(&g) {
+                while fail != 0 && !child_of.contains_key(&key(fail, g)) {
                     fail = nodes[fail as usize].fail;
                 }
-
-                let fallback = nodes[fail as usize].transitions.get(&g).unwrap_or(0);
-                nodes[next as usize].fail = fallback;
+                let fallback = child_of.get(&key(fail, g)).copied().unwrap_or(0);
+                nodes[next].fail = fallback;
 
                 // NB: a node's `output` deliberately holds only the patterns that end *at* that
                 // node — not the ones it inherits along this failure link. The fuzzy search reports
@@ -504,21 +548,17 @@ impl FuzzyAhoCorasickBuilder {
                 //
                 // The exact single-pass scan still needs the inherited set, and gets it by walking
                 // the failure chain from the reached state — the classic output-link traversal.
-                // Doing it there instead of here also drops a build-time quadratic `contains` per
-                // inherited entry.
-
                 let inherits_here =
                     !nodes[fallback as usize].output.is_empty() || inherits[fallback as usize];
-                inherits[next as usize] = inherits_here;
+                inherits[next] = inherits_here;
                 has_suffix_patterns |= inherits_here;
 
-                if nodes[next as usize].weight < nodes[fallback as usize].weight {
-                    nodes[next as usize].weight = nodes[fallback as usize].weight;
+                if nodes[next].weight < nodes[fallback as usize].weight {
+                    nodes[next].weight = nodes[fallback as usize].weight;
                 }
-
-                queue.push_back(next);
             }
         }
+        drop(inherits);
 
         // propagate weights up the fail chain (Horák)
         for i in (1..nodes.len()).rev() {
@@ -541,17 +581,17 @@ impl FuzzyAhoCorasickBuilder {
         let effective_limits = self.limits;
 
         // The limit data of every profile: the default one from the builder's and the patterns' own
-        // limits, then each extra profile from its rule. Built before the trie is compacted below.
+        // limits, then each extra profile from its rule.
         let mut profiles = Vec::with_capacity(1 + self.profiles.len());
         profiles.push(Self::limit_profile(
-            nodes.len(),
+            node_count,
             &paths,
             patterns.iter().map(|p| p.limits.clone()).collect(),
             effective_limits,
         ));
         for rule in &self.profiles {
             profiles.push(Self::limit_profile(
-                nodes.len(),
+                node_count,
                 &paths,
                 patterns
                     .iter()
@@ -562,18 +602,24 @@ impl FuzzyAhoCorasickBuilder {
         }
         drop(paths);
 
-        // Materialise the flat edge list the search hot path iterates over, now that the trie
-        // (including any minimisation) is final. Order follows `transitions`' iteration order —
-        // deterministic given the fixed-seed hasher — which is exactly the order the search
-        // previously iterated the map in, so tie-breaking among equal-similarity matches is
-        // unchanged.
-        for node in &mut nodes {
-            node.edges = node
-                .transitions
-                .iter()
-                .map(|(g, &next)| Edge::new(crate::structs::grapheme_char(g), next, g.len() == 1))
+        // The flat edge list the search hot path iterates over, and the map of the edges an edge's
+        // `char` does not tell apart: a grapheme of several `char`s, the `char` that stands for
+        // one, and the empty grapheme (a lone mark folded away), whose `char` is `\0`'s. Any other
+        // grapheme is looked up by its `char` among the edges (`Node::find_transition`).
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.edges = children_of(i)
+                .map(|child| {
+                    let g = graphemes[edge_grapheme[child] as usize].as_str();
+                    Edge::new(crate::structs::grapheme_char(g), child as u32, g.len() == 1)
+                })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
+            for child in children_of(i) {
+                let g = &graphemes[edge_grapheme[child] as usize];
+                if crate::structs::told_by_char(g).is_none() {
+                    node.transitions.insert(g.clone(), child as u32);
+                }
+            }
             // Precompute the ASCII edge-char bitmap the dead-end filter probes (see `Node::edge_bits`).
             // Only single-byte graphemes can have a first `char` < 128, so the bitmap answers every
             // ASCII probe exactly.
@@ -607,38 +653,23 @@ impl FuzzyAhoCorasickBuilder {
             }
         }
 
-        // Per-node reachable bounds (longest pattern / heaviest weight reachable from each node).
-        // Seed each node from the patterns that complete at it, then propagate descendants' values
-        // up the transition edges to a fixpoint. The `max` update is monotone and bounded, so this
-        // converges even if minimisation turned the trie into a DAG with shared subtrees.
-        let mut reach_len: Vec<usize> = vec![0; nodes.len()];
-        let mut reach_weight: Vec<f32> = vec![0.0; nodes.len()];
-        for (i, node) in nodes.iter().enumerate() {
-            for &p in &node.output {
-                reach_len[i] = reach_len[i].max(patterns[p as usize].grapheme_len);
-                reach_weight[i] = reach_weight[i].max(patterns[p as usize].weight);
+        // Per-node reachable bounds (longest pattern / heaviest weight reachable from each node),
+        // and each node's depth. A child comes after its parent, so one pass from the last node
+        // settles the bounds and one from the first the depths.
+        let mut reach_len: Vec<usize> = vec![0; node_count];
+        let mut reach_weight: Vec<f32> = vec![0.0; node_count];
+        for i in (0..node_count).rev() {
+            let (mut best_len, mut best_weight) = (0usize, 0.0f32);
+            for &p in &nodes[i].output {
+                best_len = best_len.max(patterns[p as usize].grapheme_len);
+                best_weight = best_weight.max(patterns[p as usize].weight);
             }
-        }
-        // Iterate high index → low: in the freshly built trie a child always has a higher index
-        // than its parent, so descendants are finalised before their parent and a single pass
-        // suffices. The `changed` loop only does extra work if minimisation turned the trie into a
-        // DAG; `max` is monotone and bounded, so it still converges.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for i in (0..nodes.len()).rev() {
-                let (mut best_len, mut best_weight) = (reach_len[i], reach_weight[i]);
-                for &child in nodes[i].transitions.values() {
-                    best_len = best_len.max(reach_len[child as usize]);
-                    best_weight = best_weight.max(reach_weight[child as usize]);
-                }
-                // `max` is monotone, so a change can only be an increase.
-                if best_len > reach_len[i] || best_weight > reach_weight[i] {
-                    reach_len[i] = best_len;
-                    reach_weight[i] = best_weight;
-                    changed = true;
-                }
+            for child in children_of(i) {
+                best_len = best_len.max(reach_len[child]);
+                best_weight = best_weight.max(reach_weight[child]);
             }
+            reach_len[i] = best_len;
+            reach_weight[i] = best_weight;
         }
         for (i, node) in nodes.iter_mut().enumerate() {
             // Both coefficients carry a margin for rounding, so the ceiling they give is never
@@ -651,21 +682,10 @@ impl FuzzyAhoCorasickBuilder {
             node.prune_len = len * PRUNE_MARGIN + PRUNE_SLACK;
             node.prune_len_over_weight = len / reach_weight[i] * PRUNE_MARGIN;
         }
-        // Each node's depth: a parent has the lower index, so one pass in index order settles a
-        // trie; the loop only repeats if minimisation merged nodes of different depths.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for i in 0..nodes.len() {
-                let below = nodes[i].depth + 1;
-                let children: Vec<u32> = nodes[i].transitions.values().copied().collect();
-                for child in children {
-                    let child = &mut nodes[child as usize];
-                    if child.depth < below {
-                        child.depth = below;
-                        changed = true;
-                    }
-                }
+        for i in 0..node_count {
+            let below = nodes[i].depth + 1;
+            for child in children_of(i) {
+                nodes[child].depth = below;
             }
         }
 
@@ -693,14 +713,17 @@ impl FuzzyAhoCorasickBuilder {
                 directed.push((ga.clone(), gb.clone(), penalty));
                 directed.push((gb, ga, penalty));
             }
-            for start in 0..nodes.len() {
+            for start in 0..node_count {
                 let mut mts: Vec<MappingTransition> = Vec::new();
                 for (pat, hay, penalty) in &directed {
-                    let mut cur: usize = start;
+                    let mut cur = start as u32;
                     let mut ok = true;
                     for g in pat {
-                        if let Some(nx) = nodes[cur].transitions.get(g) {
-                            cur = nx as usize;
+                        if let Some(nx) = interned
+                            .get(g.as_str())
+                            .and_then(|&g| child_of.get(&key(cur, g)))
+                        {
+                            cur = *nx;
                         } else {
                             ok = false;
                             break;
@@ -713,7 +736,7 @@ impl FuzzyAhoCorasickBuilder {
                                 .map(|g| g.as_str().into())
                                 .collect::<Vec<Box<str>>>()
                                 .into_boxed_slice(),
-                            next: cur as u32,
+                            next: cur,
                             penalty: *penalty,
                         });
                     }
@@ -724,31 +747,24 @@ impl FuzzyAhoCorasickBuilder {
             }
         }
 
-        // Compact the finished trie. The build needs every edge in `transitions`, but the search
-        // only consults the map for a multi-byte grapheme (`Node::find_transition`,
-        // `Node::has_matching_edge_grapheme`): single-byte edges are answered from `edges` and
-        // `edge_bits`. Keeping the single-byte entries cost a hash table plus a heap-allocated
-        // `String` key per edge, which dominated the memory of a small automaton; an ASCII-only
-        // node now carries an empty map, which allocates nothing. Spare `Vec` capacity left over
-        // from the build is returned as well.
         for node in &mut nodes {
-            node.transitions.retain(|grapheme| grapheme.len() > 1);
             node.output.shrink_to_fit();
         }
-        nodes.shrink_to_fit();
-
         let mut patterns = patterns;
         patterns.shrink_to_fit();
         let edge_skip = EdgeSkip::new(nodes[0].edge_bits);
-        // An edge's `char` is `MULTI_CHAR` for a grapheme of several, and for that `char` itself,
-        // which an edge would then be taken for such a grapheme of the text: neither is allowed.
+        // Every edge told by its `char` alone (`told_by_char`). An edge's `char` is `MULTI_CHAR`
+        // for a grapheme of several, and for that `char` itself, which would be taken for such a
+        // grapheme of the text; and `\0` for the empty grapheme, which would be taken for a `\0`.
         let single_char_edges = nodes.iter().all(|node| {
-            node.edges
-                .iter()
-                .all(|edge| edge.first_char != crate::structs::MULTI_CHAR)
+            node.edges.iter().all(|edge| {
+                edge.first_char != crate::structs::MULTI_CHAR
+                    && (edge.first_char != '\0' || edge.is_single_byte())
+            })
         });
         FuzzyAhoCorasick {
             single_char_edges,
+            fill_plan: std::sync::OnceLock::new(),
             nodes,
             patterns,
             similarity,

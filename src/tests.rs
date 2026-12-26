@@ -2253,35 +2253,45 @@ fn ranking_uses_grapheme_length_not_byte_length() {
     );
 }
 
-/// The finished automaton keeps `transitions` entries only for multi-byte graphemes: an ASCII
-/// trie carries no map at all, while a multi-byte edge is still found by both exact and fuzzy
-/// search.
+/// The finished automaton keeps `transitions` entries only for the graphemes a `char` does not
+/// tell apart, of several `char`s: an ASCII trie, and one of single-`char` graphemes outside ASCII,
+/// carry no map at all, while every edge is still found by both exact and fuzzy search.
 #[test]
-fn finished_trie_keeps_only_multibyte_transitions() {
+fn finished_trie_keeps_only_transitions_a_char_cannot_tell() {
     let ascii = FuzzyAhoCorasickBuilder::new()
         .fuzzy(FuzzyLimits::new().edits(1))
         .build(["ivanov", "petrov", "sidorov"]);
     assert!(ascii.nodes.iter().all(|n| n.transitions.is_empty()));
 
+    let single = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(1))
+        .build(["naïve", "日本語", "иванов"]);
+    assert!(single.nodes.iter().all(|n| n.transitions.is_empty()));
+
+    // `e` and a combining acute: one grapheme of two `char`s.
     let mixed = FuzzyAhoCorasickBuilder::new()
         .fuzzy(FuzzyLimits::new().edits(1))
-        .build(["naïve", "日本語", "plain"]);
+        .build(["naïve", "日本語", "plain", "e\u{301}cole"]);
     let kept: usize = mixed.nodes.iter().map(|n| n.transitions.len()).sum();
-    assert!(kept > 0);
+    assert_eq!(kept, 1);
     assert!(
         mixed
             .nodes
             .iter()
             .flat_map(|n| n.transitions.iter().map(|(grapheme, _)| grapheme))
-            .all(|g| g.len() > 1)
+            .all(|g| g.chars().count() > 1)
     );
     let opts = SearchOptions::new().threshold(0.6);
-    for (text, pattern) in [
-        ("a naïve b", "naïve"),
-        ("x 日本語 y", "日本語"),
-        ("naive", "naïve"),
+    for (engine, text, pattern) in [
+        (&mixed, "a naïve b", "naïve"),
+        (&mixed, "x 日本語 y", "日本語"),
+        (&mixed, "naive", "naïve"),
+        (&mixed, "l'e\u{301}cole", "e\u{301}cole"),
+        (&mixed, "l'e\u{301}colle", "e\u{301}cole"),
+        (&single, "x 日本語 y", "日本語"),
+        (&single, "иваноф", "иванов"),
     ] {
-        let found = mixed.search(text, &opts).unwrap();
+        let found = engine.search(text, &opts).unwrap();
         assert!(
             found.iter().any(|m| m.pattern.as_str() == pattern),
             "{pattern} not found in {text:?}: {found:?}"
