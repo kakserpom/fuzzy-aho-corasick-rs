@@ -5,6 +5,8 @@
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(book_present)");
+    // `--cfg fuzzy_trace` turns on the search's per-state trace (`trace!` in `search.rs`).
+    println!("cargo::rustc-check-cfg=cfg(fuzzy_trace)");
     if std::path::Path::new("book/src").exists() {
         println!("cargo::rustc-cfg=book_present");
     }

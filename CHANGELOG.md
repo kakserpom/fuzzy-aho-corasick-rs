@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Search results are unchanged.
+
+### Changed
+
+- **The letters bound of 0.8.3 is no longer ASCII only.** A letter is a grapheme's `char`, so the
+  bound now also prunes the searches of Cyrillic, Greek, accented or CJK text, and of automata
+  with graphemes of several `char`s (those edges are taken to cost nothing, which keeps it a
+  bound). It is also tested on a state before the state is queued, on the edit-limits path
+  (per-pattern limits and profiles).
+- **Large automata get the bound once the search shows it to pay.** It was only computed for
+  automata of at most 256 nodes per grapheme of the text, as its table takes a pass over the whole
+  automaton. Beyond that, the first windows are now searched without it, and the table is filled
+  once their states, projected over the windows left, outweigh its cells — or, on the edit-limits
+  path, as soon as a window alone has spent enough, the window then being searched again with it.
+  A search that stays cheap (strict limits) never fills it; the table is capped at 16 MiB.
+
+  On a name-screening workload (Russian names, Cyrillic and transliterated, per-pattern limits
+  of three edits and more at threshold 0.6): one automaton of 20k surnames 3.2x faster, one
+  automaton per record (each candidate searched) 1.9x, `SharedSearch` over the candidates 1.8x.
+  Strict limits on the large automaton, and the crate's benchmarks, are within a few percent.
+
+### Fixed
+
+- **`cargo test` no longer holds gigabytes of output.** The search printed a line per expanded
+  state, and overlap resolution one per match, under `cfg(test)`; libtest keeps a test's captured
+  output until it ends, so the property sweeps grew to several GB (and the suite took 15 s, now
+  3 s). That trace is now behind `--cfg fuzzy_trace`.
+
 ## [0.8.3] - 2026-12-20
 
 Search results are unchanged.

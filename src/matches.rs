@@ -124,11 +124,11 @@ impl<'a> FuzzyMatches<'a> {
             let next_ok = pos == occupied.len() || occupied[pos].0 >= m.end;
             if prev_ok && next_ok {
                 occupied.insert(pos, (m.start, m.end));
-                #[cfg(test)]
+                #[cfg(fuzzy_trace)]
                 println!("ACCEPTING: \t{m:?}");
                 true
             } else {
-                #[cfg(test)]
+                #[cfg(fuzzy_trace)]
                 println!("DISCARDING OVERLAPPING: {m:?}");
                 false
             }
@@ -148,7 +148,7 @@ impl<'a> FuzzyMatches<'a> {
                 UniqueId::Automatic(m.pattern_index)
             };
             if used_patterns.contains(&unique_id) {
-                #[cfg(test)]
+                #[cfg(fuzzy_trace)]
                 println!("DISCARDING OVERLAPPING: {m:?}");
                 false
             } else {
@@ -160,11 +160,11 @@ impl<'a> FuzzyMatches<'a> {
                 if prev_ok && next_ok {
                     used_patterns.insert(unique_id);
                     occupied.insert(pos, (m.start, m.end));
-                    #[cfg(test)]
+                    #[cfg(fuzzy_trace)]
                     println!("ACCEPTING: \t{m:?}");
                     true
                 } else {
-                    #[cfg(test)]
+                    #[cfg(fuzzy_trace)]
                     println!("DISCARDING OVERLAPPING: {m:?}");
                     false
                 }
@@ -549,7 +549,7 @@ impl<'a> FuzzyMatches<'a> {
     ///   desired non-overlapping set (it does not dedupe here).
     /// - Emits unmatched prefix/suffix pieces as `Unmatched`.
     pub fn segment_iter(self) -> impl Iterator<Item = Segment<'a>> {
-        #[cfg(test)]
+        #[cfg(fuzzy_trace)]
         println!("matches: {:?}", self.inner);
         let mut segments = Vec::new();
         let mut last = 0;
@@ -596,7 +596,7 @@ impl<'a> FuzzyMatches<'a> {
         let mut result = String::new();
         let mut prev_matched = false;
         for segment in self.segment_iter() {
-            #[cfg(test)]
+            #[cfg(fuzzy_trace)]
             println!("segment: {segment:?}");
             match segment {
                 Segment::Matched(m) => {

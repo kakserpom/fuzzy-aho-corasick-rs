@@ -188,6 +188,19 @@ thread_local! {
 /// has no more nodes than this for each grapheme of the text: filling its table takes time in
 /// proportion to the nodes, the search to the text.
 const LETTER_BOUND_NODES_PER_GRAPHEME: usize = 256;
+/// A larger automaton has the table filled once the search has shown it to pay: when the states
+/// its windows are projected to take, times this, reach the table's cells. A cell costs about a
+/// nanosecond to fill and a state tens of them, so the table is then a small part of the work.
+const LETTER_BOUND_STATES_PER_CELL: usize = 8;
+/// A window is searched again with the table once the states the search has expanded without it,
+/// times this, reach its cells. A cell costs about a nanosecond to fill and a state on an
+/// automaton that large some tens of them, so the table then costs about twice what has been
+/// spent: early enough to save most of a heavy first window, late enough that a search a few
+/// thousand states long (strict limits on the same automaton) never fills it.
+const LETTER_BOUND_SPENT_PER_CELL: usize = 128;
+/// Nor more cells than this (16 MiB of them), whatever the search: the table is per search, and
+/// searches may run in parallel. An automaton of 100k nodes and a text of 15 letters take 1.6M.
+const LETTER_BOUND_MAX_CELLS: usize = 1 << 22;
 /// The margins of the letters bound: its costs are taken a little low and the penalties compared
 /// a little high, as the bound and a match's penalties are sums made in different orders.
 const LETTER_BOUND_COST_MARGIN: f32 = 0.9999;
@@ -267,13 +280,16 @@ impl Hash for VisitedKey {
     }
 }
 
+// A line per expanded state, for debugging the search by hand: build with
+// `RUSTFLAGS="--cfg fuzzy_trace"`. Not tied to `cfg(test)`: the sweeps expand millions of states,
+// and libtest holds a test's captured output in memory until it ends -- gigabytes of it.
 #[allow(unused_macros)]
-#[cfg(test)]
+#[cfg(fuzzy_trace)]
 macro_rules! trace {
     ($($arg:tt)*) => { println!($($arg)*); };
 }
 #[allow(unused_macros)]
-#[cfg(not(test))]
+#[cfg(not(fuzzy_trace))]
 macro_rules! trace {
     ($($arg:tt)*) => {};
 }
@@ -292,49 +308,74 @@ impl FuzzyAhoCorasick {
     /// What a state at each node can afford, given the letters the rest of the text lacks: the
     /// most a pattern completed from the node tolerates at `similarity_threshold`, less what
     /// its remaining letters absent from the text's suffix cost at least. The columns are the
-    /// distinct sets of letters the suffixes of `text_chars` (single ASCII `char`s) lack.
+    /// distinct sets of letters the suffixes of `text_chars` lack.
+    ///
+    /// A letter is a grapheme's `char` ([`grapheme_char`](crate::structs::grapheme_char)). An edge
+    /// of a single-`char` grapheme can be taken exactly only at a grapheme of the text that is that
+    /// same `char`, so whether the rest of the text has its letter is decided exactly. An edge of
+    /// several `char`s ([`MULTI_CHAR`]) may be taken exactly at any such grapheme of the text,
+    /// which the `char` does not tell apart, so it is taken to be present everywhere and to cost
+    /// nothing: the bound stays a bound, only a looser one.
     #[inline(never)]
     fn letter_bound(&self, text_chars: &[char], similarity_threshold: f32) -> LetterBound {
-        let mut column_of: Vec<u32> = Vec::new();
-        let mut slack: Vec<f32> = Vec::new();
-        let mut columns;
-        // The suffixes of the text, from the empty one: a letter is absent from them up to
-        // the column where it first appears (`present_from`), and present from there on.
-        let mut present_from = [u32::MAX; 128];
-        let mut present = 0u128;
-        column_of.resize(text_chars.len() + 1, 0);
-        columns = 1;
+        use crate::structs::MULTI_CHAR;
+        let mut column_of: Vec<u32> = vec![0; text_chars.len() + 1];
+        // The suffixes of the text, from the empty one: a letter is absent from them up to the
+        // column where it first appears (`present_from`), and present from there on. ASCII in an
+        // array, the rest -- a handful of letters in any one text -- in a map.
+        let mut present_ascii = [u32::MAX; 128];
+        let mut present_other: FxHashMap<char, u32> = FxHashMap::default();
+        // The letters of the text, each once: what an absent letter may be substituted for.
+        let mut present: Vec<char> = Vec::new();
+        let mut columns = 1usize;
         for (j, &ch) in text_chars.iter().enumerate().rev() {
-            if let Some(first) = present_from.get_mut(ch as usize)
-                && *first == u32::MAX
-            {
+            let first = match present_ascii.get_mut(ch as usize) {
+                Some(first) => first,
+                None => present_other.entry(ch).or_insert(u32::MAX),
+            };
+            if *first == u32::MAX {
                 *first = columns as u32;
-                present |= 1u128 << (ch as u32);
+                present.push(ch);
                 columns += 1;
             }
             column_of[j] = (columns - 1) as u32;
         }
+        let present_from = |letter: char| -> usize {
+            if letter == MULTI_CHAR {
+                return 0;
+            }
+            let first = match present_ascii.get(letter as usize) {
+                Some(&first) => first,
+                None => present_other.get(&letter).copied().unwrap_or(u32::MAX),
+            };
+            (first as usize).min(columns)
+        };
         // What a letter the text has none left of costs at least: deleted, or substituted
         // for the letter of the text most like it. Worked out for the letters met only, and
         // a little low, as a bound that is summed in another order than a match's penalties.
-        let mut missing = [f32::NAN; 128];
-        let mut cost_of = |letter: usize| {
-            if missing[letter].is_nan() {
+        let mut missing_ascii = [f32::NAN; 128];
+        let mut missing_other: FxHashMap<char, f32> = FxHashMap::default();
+        let mut cost_of = |letter: char| -> f32 {
+            let cached = match missing_ascii.get_mut(letter as usize) {
+                Some(cost) => cost,
+                None => missing_other.entry(letter).or_insert(f32::NAN),
+            };
+            if cached.is_nan() {
                 let mut least = self.penalties.deletion;
-                let mut others = present & !(1u128 << letter);
-                while others != 0 {
-                    let other = others.trailing_zeros() as u8;
-                    others &= others - 1;
-                    let sim = similarity_of(self.similarity, letter as u8 as char, other as char);
+                for &other in &present {
+                    if other == letter {
+                        continue;
+                    }
+                    let sim = similarity_of(self.similarity, letter, other);
                     if sim >= self.min_symbol_similarity {
                         least = least.min(self.penalties.substitution * (1.0 - sim));
                     }
                 }
-                missing[letter] = least.max(0.0) * LETTER_BOUND_COST_MARGIN;
+                *cached = least.max(0.0) * LETTER_BOUND_COST_MARGIN;
             }
-            missing[letter]
+            *cached
         };
-        slack.resize(self.nodes.len() * columns, f32::NEG_INFINITY);
+        let mut slack: Vec<f32> = vec![f32::NEG_INFINITY; self.nodes.len() * columns];
         let mut row = vec![0.0f32; columns];
         // A child has the higher index in a trie, so one pass from the last node settles
         // it; the loop repeats only where minimisation has merged nodes out of that order.
@@ -358,14 +399,11 @@ impl FuzzyAhoCorasick {
                     .fold(f32::NEG_INFINITY, f32::max);
                 row.fill(own);
                 for edge in &n.edges {
-                    let letter = edge.first_char as usize;
                     let child = edge.next() as usize * columns;
                     let child = &slack[child..child + columns];
-                    let absent_below = present_from
-                        .get(letter)
-                        .map_or(0, |&first| (first as usize).min(columns));
+                    let absent_below = present_from(edge.first_char);
                     if absent_below > 0 {
-                        let cost = cost_of(letter);
+                        let cost = cost_of(edge.first_char);
                         for (best, &below) in row[..absent_below].iter_mut().zip(child) {
                             *best = best.max(below - cost);
                         }
@@ -1453,36 +1491,43 @@ impl FuzzyAhoCorasick {
         // amount; the columns are the distinct sets of letters the text's suffixes lack, far
         // fewer than its positions.
         //
-        // The table is filled for every search, so it is for the searches it pays for: those
-        // that may make two edits or more and whose longest pattern tolerates two missing
-        // letters, where the states of a start position are hundreds, and whose automaton is
-        // small beside the text. Single-`char` edges and an ASCII text
-        // only (`char_edges`), which also leaves out the mappings, where one grapheme of the
-        // text can take several of the pattern; and not with a beam, as the ceiling is not.
-        let letter_bound = char_edges
-            && prune_at_push
-            && MAX_EDITS_FAST >= 2
-            && max_penalties >= 2.0 * pen.deletion.min(pen.substitution)
-            && trie.len() <= LETTER_BOUND_NODES_PER_GRAPHEME * text_chars.len();
-        let LetterBound {
-            slack,
-            column_of,
-            columns,
-        } = if letter_bound {
-            self.letter_bound(text_chars, similarity_threshold)
-        } else {
-            LetterBound::default()
-        };
-        let affordable = |node: u32, penalties: f32, j: u32| {
-            !letter_bound
-                || penalties
-                    <= slack[node as usize * columns + column_of[j as usize] as usize]
-                        + LETTER_BOUND_SLACK
-        };
+        // The table costs a pass over the whole automaton per column, so it is for the searches
+        // it pays for: those that may make two edits or more and whose longest pattern tolerates
+        // two missing letters. Not with mappings, where one grapheme of the text can take several
+        // of the pattern, and not with a beam, as the ceiling is not.
+        //
+        // When the automaton is small beside the text it is filled up front. Otherwise whether it
+        // pays depends on how many states the search expands, which only the search tells: the
+        // same automaton and text take hundreds of times more states under loose limits than
+        // under strict ones. So the first windows are searched without it, and it is filled once
+        // the states they took, carried over the windows left, outweigh its cells -- the way
+        // `auto_beam` caps a search by what it has spent. Bounding a search part-way is sound:
+        // the bound only drops states that cannot reach a match.
+        //
+        // Made of const generics only, so a constant in each instantiation.
+        let boundable = !MAPPINGS && MAX_EDITS_FAST >= 2;
+        // The limits path (`MAX_EDITS_FAST == 255`: edit limits per pattern or profile), whose
+        // states cost the most and are the most numerous, also tests the bound on a state before
+        // it is queued, as the ceiling is, and not only once it is dequeued (7-20% there), and
+        // restarts a window that turns out heavy with the bound (below). On the fixed-budget
+        // paths, whose searches are typically a few microseconds, either measured 2-10% slower,
+        // so they leave the test to the dequeue and fill the bound between windows only.
+        let limits_path = MAX_EDITS_FAST == 255;
+        let can_bound =
+            boundable && prune_at_push && max_penalties >= 2.0 * pen.deletion.min(pen.substitution);
+        // An upper bound on the table's cells: a column per distinct letter of the text, and one.
+        let bound_cells = trie.len().saturating_mul(text_chars.len() + 1);
+        let mut bound: Option<LetterBound> = None;
+        // Whether filling the table is still to be decided.
+        let mut bound_pending = can_bound && bound_cells <= LETTER_BOUND_MAX_CELLS;
+        if bound_pending && trie.len() <= LETTER_BOUND_NODES_PER_GRAPHEME * text_chars.len() {
+            bound = Some(self.letter_bound(text_chars, similarity_threshold));
+            bound_pending = false;
+        }
+        // The windows searched so far without the table, and the states they queued.
+        let mut unbounded_windows = 0usize;
+        let mut unbounded_states = 0usize;
 
-        let live_at = |node: u32, penalties: f32, j: u32| {
-            !prune_at_push || penalties <= ceiling(&trie[node as usize], j)
-        };
         let mut effective_beam = self.beam_width;
         let mut states_expanded = 0usize;
 
@@ -1523,287 +1568,649 @@ impl FuzzyAhoCorasick {
                 graphemes.gs_text(start)
             );
 
-            queue.clear();
-            if dedup {
-                visited.next_window();
+            if bound_pending && unbounded_windows > 0 {
+                let windows_left = text_chars.len() - start;
+                let projected = unbounded_states / unbounded_windows * windows_left;
+                if projected.saturating_mul(LETTER_BOUND_STATES_PER_CELL) >= bound_cells {
+                    bound = Some(self.letter_bound(text_chars, similarity_threshold));
+                    bound_pending = false;
+                }
             }
-            let start = start as u32;
-            // Every state in this window starts its span here, so the span's start byte offset is
-            // fixed for the window: computed once instead of per reporting state. The old code
-            // carried a `matched_start` field in `State` purely to be able to recompute this.
-            let start_byte = graphemes.gs_byte_offset(start as usize);
-            queue.push(State {
-                node: 0,
-                j: start,
-                matched_end: start,
-                penalties: 0.,
-                edits: 0,
-                packed_counts: 0,
-                #[cfg(debug_assertions)]
-                notes: vec![],
-            });
-
-            let mut q_idx = 0;
-            while q_idx < queue.len() {
-                // Beam pruning: if queue grows too large, keep only best candidates
-                if let Some(bw) = effective_beam {
-                    let remaining = queue.len() - q_idx;
-                    if remaining > bw * 2 {
-                        // Keep only the `bw` lowest-penalty states. We don't need them sorted
-                        // (the dedup and best-map logic is order-independent for the final result),
-                        // so use a partial selection (O(n)) instead of a full sort (O(n log n)).
-                        queue[q_idx..].select_nth_unstable_by(bw - 1, |a, b| {
-                            a.penalties.total_cmp(&b.penalties)
-                        });
-                        queue.truncate(q_idx + bw);
-                    }
-                }
-                let State {
-                    node,
-                    j,
-                    matched_end,
-                    penalties,
-                    edits,
-                    packed_counts,
-                    ..
-                } = queue[q_idx];
-                #[cfg(debug_assertions)]
-                let notes = queue[q_idx].notes.clone();
-                q_idx += 1;
-
-                // State deduplication: skip if an equal-or-better (lower-penalty) state with the
-                // same automaton position, matched span, and per-edit-type counts was already
-                // expanded. This collapses the exponential set of insertion/deletion paths that
-                // reach the same position into a polynomial number of distinct states.
-                //
-                // Skipped entirely when no edit is permitted: the walk is then a pure trie
-                // traversal, whose states all have distinct nodes, so the map could never match.
-                #[cfg(test)]
-                if !dedup {
-                    STATES_EXPANDED.with(|c| c.set(c.get() + 1));
-                }
-
-                if dedup
-                    && visited
-                        .probe_and_update(
-                            VisitedKey {
-                                node,
-                                j,
-                                matched_end,
-                                packed_counts,
-                            },
-                            penalties,
-                        )
-                        .is_some_and(|seen| seen <= penalties)
-                {
-                    continue;
-                }
-
-                let node_ref = &trie[node as usize];
-
-                // Early pruning against this node's own (tight) ceiling: a state whose penalties
-                // exceed what the longest/heaviest pattern still reachable from here allows cannot
-                // yield an above-threshold match, and neither can any descendant (edits only add
-                // penalties) — so pruning here cuts the entire subtree. This is tighter than the
-                // global `max_penalties` used for the push guards, and it reuses the node reference
-                // already loaded below, so it costs nothing extra on the hot path.
-                if penalties > ceiling(node_ref, j) || !affordable(node, penalties, j) {
-                    continue;
-                }
-
-                let Node { output, edges, .. } = node_ref;
-
-                // Remaining penalty budget for push-time guards. Computing this once saves
-                // an FP add per guard (substitution, swap, insertion, deletion).
-                let remaining = max_penalties - penalties;
-
-                // Per-node limits are the same for every edit-type check below; compute once instead
-                // of re-deriving them (a pattern lookup) up to four times per state. Skip the lookup
-                // entirely in the common case where no pattern has its own limits.
-                let node_limits = if has_pattern_limits {
-                    profile.get_node_limits(node)
-                } else {
-                    None
+            // On the limits path, a window that turns out to expand enough states to pay for the
+            // table on its own is not left to finish without it: the table is filled and the
+            // window searched again from its start, which reports nothing the first attempt did
+            // not or would not have (`best` keeps the best match of each span). What the first
+            // attempt spent is about half of what the table then costs.
+            let mut restart_at = if bound_pending {
+                (bound_cells / LETTER_BOUND_SPENT_PER_CELL).saturating_sub(unbounded_states)
+            } else {
+                usize::MAX
+            };
+            'attempt: loop {
+                let (slack, column_of, columns) = match &bound {
+                    Some(b) => (b.slack.as_slice(), b.column_of.as_slice(), b.columns),
+                    None => (&[][..], &[][..], 0),
                 };
+                // A compile-time `false` where the bound can never be filled.
+                let bounded = boundable && bound.is_some();
+                // Macros rather than closures: as closures, the one capturing the other and
+                // both the bound's slices, they stopped being inlined into the push sites, and
+                // the searches that never fill the bound measured 5-15% slower for it.
+                macro_rules! affordable {
+                    ($node:expr, $penalties:expr, $j:expr) => {
+                        !bounded
+                            || $penalties
+                                <= slack[$node as usize * columns + column_of[$j as usize] as usize]
+                                    + LETTER_BOUND_SLACK
+                    };
+                }
+                macro_rules! live_at {
+                    ($node:expr, $penalties:expr, $j:expr) => {{
+                        let (node, penalties, j): (u32, f32, u32) = ($node, $penalties, $j);
+                        !prune_at_push
+                            || (penalties <= ceiling(&trie[node as usize], j)
+                                && (!limits_path || affordable!(node, penalties, j)))
+                    }};
+                }
 
-                // Guard hoisted to the call site for the same reason as in the walk.
-                if !output.is_empty() {
-                    rctx.report::<MAX_EDITS_FAST>(
-                        &mut best,
-                        output,
-                        start_byte,
+                queue.clear();
+                if dedup {
+                    visited.next_window();
+                }
+                let start = start as u32;
+                // Every state in this window starts its span here, so the span's start byte offset is
+                // fixed for the window: computed once instead of per reporting state. The old code
+                // carried a `matched_start` field in `State` purely to be able to recompute this.
+                let start_byte = graphemes.gs_byte_offset(start as usize);
+                queue.push(State {
+                    node: 0,
+                    j: start,
+                    matched_end: start,
+                    penalties: 0.,
+                    edits: 0,
+                    packed_counts: 0,
+                    #[cfg(debug_assertions)]
+                    notes: vec![],
+                });
+
+                let mut q_idx = 0;
+                while q_idx < queue.len() {
+                    if limits_path && q_idx >= restart_at {
+                        bound = Some(self.letter_bound(text_chars, similarity_threshold));
+                        bound_pending = false;
+                        restart_at = usize::MAX;
+                        continue 'attempt;
+                    }
+                    // Beam pruning: if queue grows too large, keep only best candidates
+                    if let Some(bw) = effective_beam {
+                        let remaining = queue.len() - q_idx;
+                        if remaining > bw * 2 {
+                            // Keep only the `bw` lowest-penalty states. We don't need them sorted
+                            // (the dedup and best-map logic is order-independent for the final result),
+                            // so use a partial selection (O(n)) instead of a full sort (O(n log n)).
+                            queue[q_idx..].select_nth_unstable_by(bw - 1, |a, b| {
+                                a.penalties.total_cmp(&b.penalties)
+                            });
+                            queue.truncate(q_idx + bw);
+                        }
+                    }
+                    let State {
+                        node,
+                        j,
                         matched_end,
                         penalties,
                         edits,
                         packed_counts,
-                    );
-                }
+                        ..
+                    } = queue[q_idx];
+                    #[cfg(debug_assertions)]
+                    let notes = queue[q_idx].notes.clone();
+                    q_idx += 1;
 
-                //
-                // 1) Same or similar symbol — only within the text
-                //
-                let is_last_edit = MAX_EDITS_FAST != 255 && edits + 1 >= MAX_EDITS_FAST;
-                // Per edit type: whether a child reached by one more edit of that type can edit no
-                // further, so it can only report or follow exact transitions — the condition for
-                // the dead-end filters below. On the fast path that is `is_last_edit`. On the
-                // limits path it is decided by this node's bounds, which cover every pattern still
-                // reachable and so every bound the child will be gated on (a child reaches a subset
-                // of those patterns): saturated here means saturated there.
-                let (last_sub, last_ins, last_del) = if MAX_EDITS_FAST == 255 {
-                    let b = profile.gate_bounds(node_limits);
-                    let saturated_after = |shift: u32| {
-                        let count = |s: u32| {
-                            ((packed_counts >> s) & 0xFF) as NumEdits + NumEdits::from(s == shift)
-                        };
-                        edits.saturating_add(1) >= b.edits
-                            || (count(0) >= b.insertions
-                                && count(8) >= b.deletions
-                                && count(16) >= b.substitutions
-                                && count(24) >= b.swaps)
-                    };
-                    (saturated_after(16), saturated_after(0), saturated_after(8))
-                } else {
-                    (is_last_edit, is_last_edit, is_last_edit)
-                };
-                // Compute current_ch once and reuse in both the exact-match section (inside
-                // `if j < text_len`) and the deletion section (outside it), avoiding a
-                // redundant `gs_first_char(j)` call per state.
-                let current_ch = if j < text_len {
-                    text_chars[j as usize]
-                } else {
-                    '\0'
-                };
-                if j < text_len {
-                    // For dead-end filtering: if at the last edit level, check
-                    // whether text[j+1] can match any child's outgoing edge.
-                    // Only compute when edits are still available (i.e., at the
-                    // last edit level where dead-end filtering is applicable);
-                    // for non-root states with exhausted edit budget, the
-                    // substitution/insertion blocks are skipped, so this is dead.
-                    let next_ch_opt = if (last_sub || last_ins)
-                        && (MAX_EDITS_FAST == 255 || edits < MAX_EDITS_FAST)
-                        && j + 1 < text_len
+                    // State deduplication: skip if an equal-or-better (lower-penalty) state with the
+                    // same automaton position, matched span, and per-edit-type counts was already
+                    // expanded. This collapses the exponential set of insertion/deletion paths that
+                    // reach the same position into a polynomial number of distinct states.
+                    //
+                    // Skipped entirely when no edit is permitted: the walk is then a pure trie
+                    // traversal, whose states all have distinct nodes, so the map could never match.
+                    #[cfg(test)]
+                    if !dedup {
+                        STATES_EXPANDED.with(|c| c.set(c.get() + 1));
+                    }
+
+                    if dedup
+                        && visited
+                            .probe_and_update(
+                                VisitedKey {
+                                    node,
+                                    j,
+                                    matched_end,
+                                    packed_counts,
+                                },
+                                penalties,
+                            )
+                            .is_some_and(|seen| seen <= penalties)
                     {
-                        Some(text_chars[(j + 1) as usize])
+                        continue;
+                    }
+
+                    let node_ref = &trie[node as usize];
+
+                    // Early pruning against this node's own (tight) ceiling: a state whose penalties
+                    // exceed what the longest/heaviest pattern still reachable from here allows cannot
+                    // yield an above-threshold match, and neither can any descendant (edits only add
+                    // penalties) — so pruning here cuts the entire subtree. This is tighter than the
+                    // global `max_penalties` used for the push guards, and it reuses the node reference
+                    // already loaded below, so it costs nothing extra on the hot path.
+                    if penalties > ceiling(node_ref, j) || !affordable!(node, penalties, j) {
+                        continue;
+                    }
+
+                    let Node { output, edges, .. } = node_ref;
+
+                    // Remaining penalty budget for push-time guards. Computing this once saves
+                    // an FP add per guard (substitution, swap, insertion, deletion).
+                    let remaining = max_penalties - penalties;
+
+                    // Per-node limits are the same for every edit-type check below; compute once instead
+                    // of re-deriving them (a pattern lookup) up to four times per state. Skip the lookup
+                    // entirely in the common case where no pattern has its own limits.
+                    let node_limits = if has_pattern_limits {
+                        profile.get_node_limits(node)
                     } else {
                         None
                     };
-                    // The *grapheme* at `j + 1`, for the dead-end filters. Held separately from
-                    // `next_ch_opt` because that one is the swap's `char` while the filters need the
-                    // whole grapheme -- and because a closure capturing `graphemes` and `j` measured
-                    // 17% slower in this loop than one capturing nothing.
-                    let next_gs = next_ch_opt.map(|_| graphemes.gs_text((j + 1) as usize));
-                    // Whether anything has been aligned yet, i.e. the engine's original
-                    // `matched_start != matched_end || matched_start != j` with `matched_start`
-                    // replaced by this window's `start`. See the window loop for why that field is
-                    // gone.
-                    let aligned = matched_end != start || start != j;
 
-                    // Exact transition: for ASCII storage, `gs_find_transition` goes straight
-                    // to the char-based edge scan, skipping `&str` creation and byte-length check.
-                    // When every edge and every text grapheme is a single `char`, the first `char`
-                    // identifies the edge, so the scan can skip the single-byte check too.
-                    let exact_next = if char_edges {
-                        node_ref.find_transition_char_no_mappings(current_ch)
-                    } else {
-                        graphemes.gs_find_transition(node_ref, j as usize, current_ch)
-                    };
-                    if let Some(next_node) = exact_next {
-                        trace!(
-                            "  match   {:>8} ─ok→ node={}  sim=1.00",
-                            graphemes.gs_text(j as usize),
-                            next_node
+                    // Guard hoisted to the call site for the same reason as in the walk.
+                    if !output.is_empty() {
+                        rctx.report::<MAX_EDITS_FAST>(
+                            &mut best,
+                            output,
+                            start_byte,
+                            matched_end,
+                            penalties,
+                            edits,
+                            packed_counts,
                         );
-                        if live_at(next_node, penalties, j + 1) {
-                            queue.push(State {
-                                node: next_node,
-                                j: j + 1,
-                                matched_end: j + 1,
-                                penalties,
+                    }
+
+                    //
+                    // 1) Same or similar symbol — only within the text
+                    //
+                    let is_last_edit = MAX_EDITS_FAST != 255 && edits + 1 >= MAX_EDITS_FAST;
+                    // Per edit type: whether a child reached by one more edit of that type can edit no
+                    // further, so it can only report or follow exact transitions — the condition for
+                    // the dead-end filters below. On the fast path that is `is_last_edit`. On the
+                    // limits path it is decided by this node's bounds, which cover every pattern still
+                    // reachable and so every bound the child will be gated on (a child reaches a subset
+                    // of those patterns): saturated here means saturated there.
+                    let (last_sub, last_ins, last_del) = if MAX_EDITS_FAST == 255 {
+                        let b = profile.gate_bounds(node_limits);
+                        let saturated_after = |shift: u32| {
+                            let count = |s: u32| {
+                                ((packed_counts >> s) & 0xFF) as NumEdits
+                                    + NumEdits::from(s == shift)
+                            };
+                            edits.saturating_add(1) >= b.edits
+                                || (count(0) >= b.insertions
+                                    && count(8) >= b.deletions
+                                    && count(16) >= b.substitutions
+                                    && count(24) >= b.swaps)
+                        };
+                        (saturated_after(16), saturated_after(0), saturated_after(8))
+                    } else {
+                        (is_last_edit, is_last_edit, is_last_edit)
+                    };
+                    // Compute current_ch once and reuse in both the exact-match section (inside
+                    // `if j < text_len`) and the deletion section (outside it), avoiding a
+                    // redundant `gs_first_char(j)` call per state.
+                    let current_ch = if j < text_len {
+                        text_chars[j as usize]
+                    } else {
+                        '\0'
+                    };
+                    if j < text_len {
+                        // For dead-end filtering: if at the last edit level, check
+                        // whether text[j+1] can match any child's outgoing edge.
+                        // Only compute when edits are still available (i.e., at the
+                        // last edit level where dead-end filtering is applicable);
+                        // for non-root states with exhausted edit budget, the
+                        // substitution/insertion blocks are skipped, so this is dead.
+                        let next_ch_opt = if (last_sub || last_ins)
+                            && (MAX_EDITS_FAST == 255 || edits < MAX_EDITS_FAST)
+                            && j + 1 < text_len
+                        {
+                            Some(text_chars[(j + 1) as usize])
+                        } else {
+                            None
+                        };
+                        // The *grapheme* at `j + 1`, for the dead-end filters. Held separately from
+                        // `next_ch_opt` because that one is the swap's `char` while the filters need the
+                        // whole grapheme -- and because a closure capturing `graphemes` and `j` measured
+                        // 17% slower in this loop than one capturing nothing.
+                        let next_gs = next_ch_opt.map(|_| graphemes.gs_text((j + 1) as usize));
+                        // Whether anything has been aligned yet, i.e. the engine's original
+                        // `matched_start != matched_end || matched_start != j` with `matched_start`
+                        // replaced by this window's `start`. See the window loop for why that field is
+                        // gone.
+                        let aligned = matched_end != start || start != j;
+
+                        // Exact transition: for ASCII storage, `gs_find_transition` goes straight
+                        // to the char-based edge scan, skipping `&str` creation and byte-length check.
+                        // When every edge and every text grapheme is a single `char`, the first `char`
+                        // identifies the edge, so the scan can skip the single-byte check too.
+                        let exact_next = if char_edges {
+                            node_ref.find_transition_char_no_mappings(current_ch)
+                        } else {
+                            graphemes.gs_find_transition(node_ref, j as usize, current_ch)
+                        };
+                        if let Some(next_node) = exact_next {
+                            trace!(
+                                "  match   {:>8} ─ok→ node={}  sim=1.00",
+                                graphemes.gs_text(j as usize),
+                                next_node
+                            );
+                            if live_at!(next_node, penalties, j + 1) {
+                                queue.push(State {
+                                    node: next_node,
+                                    j: j + 1,
+                                    matched_end: j + 1,
+                                    penalties,
+                                    edits,
+                                    packed_counts,
+                                    #[cfg(debug_assertions)]
+                                    notes: notes.clone(),
+                                });
+                            }
+                        }
+
+                        // Substitutions require scanning every outgoing edge, so only do so when a
+                        // substitution is still within limits. When it is not, the exact lookup above
+                        // already covered the only reachable transition.
+                        let subst_ok = if MAX_EDITS_FAST == 255 {
+                            profile.within_limits_subst(
+                                node_limits,
                                 edits,
-                                packed_counts,
+                                (packed_counts >> 16) as NumEdits,
+                            )
+                        } else {
+                            edits < MAX_EDITS_FAST
+                        };
+                        if subst_ok {
+                            // `current_ch` was already computed above from `gs_first_char(j)`.
+                            for edge in edges {
+                                let next_node = edge.next();
+                                // Skip the exact transition (already enqueued above). Its target is
+                                // reached with zero penalty and no extra edit, so any edge leading to
+                                // the same node — possible after minimisation merges siblings — is
+                                // strictly dominated by it and needs no substitution branch.
+                                if Some(next_node) == exact_next {
+                                    continue;
+                                }
+                                // substitution
+                                let sim = similarity_of(similarity, edge.first_char, current_ch);
+                                // Weakest-link floor: reject a too-dissimilar character outright.
+                                if sim < min_symbol_similarity {
+                                    continue;
+                                }
+                                let penalty = pen.substitution * (1.0 - sim);
+
+                                // Skip substitutions that would push the state past the global ceiling.
+                                if penalty > remaining {
+                                    continue;
+                                }
+
+                                // Dead-end filter: at the last edit level, the child state can
+                                // only do exact match and output check. If the child has no
+                                // output and no edge matching text[j+1], skip the push.
+                                if last_sub {
+                                    let child = &trie[next_node as usize];
+                                    if child.output.is_empty()
+                                        && next_gs
+                                            .is_none_or(|g| !child.has_matching_edge_grapheme(g))
+                                    {
+                                        continue;
+                                    }
+                                }
+
+                                trace!(
+                                    "  subst {:>8?} ─sub→ {current_ch:?} \
+                                 node={}  sim={:.2} pen={:.2} edits->{}",
+                                    edge.first_char,
+                                    next_node,
+                                    sim,
+                                    penalty,
+                                    edits + 1
+                                );
                                 #[cfg(debug_assertions)]
-                                notes: notes.clone(),
-                            });
+                                let mut notes = notes.clone();
+                                #[cfg(debug_assertions)]
+                            notes.push(format!("sub {:?} -> {current_ch:?} (sim={sim:.2}, pen={penalty:.2}) (subst->{}, edits->{})", edge.first_char, ((packed_counts >> 16) & 0xFF) + 1, edits + 1));
+
+                                if inline_saturated {
+                                    // Spends the budget, so the child cannot edit again. Rather than
+                                    // hand the child straight to the walk, take its one guaranteed exact
+                                    // step here and test the *grandchild* for liveness first.
+                                    //
+                                    // Measured on 500 patterns, chains run 2.04 steps: the dead-end
+                                    // filter above guarantees the child's step succeeds, and the step
+                                    // after it misses 96% of the time. Left to the walk, every one of
+                                    // those dead grandchildren was still loaded, pruned and
+                                    // report-checked only to be discarded. A dead-end test here costs one
+                                    // load and one compare instead.
+                                    let child_pen = penalties + penalty;
+                                    let child_counts = packed_counts + 0x1_0000;
+                                    let child = &trie[next_node as usize];
+                                    if child_pen
+                                        <= child.prune_len
+                                            - child.prune_len_over_weight * similarity_threshold
+                                    {
+                                        if !child.output.is_empty() {
+                                            rctx.report::<MAX_EDITS_FAST>(
+                                                &mut best,
+                                                &child.output,
+                                                start_byte,
+                                                j + 1,
+                                                child_pen,
+                                                edits + 1,
+                                                child_counts,
+                                            );
+                                        }
+                                        if j + 1 < text_len {
+                                            let ch2 = text_chars[(j + 1) as usize];
+                                            if let Some(grand) = graphemes.gs_find_transition(
+                                                child,
+                                                (j + 1) as usize,
+                                                ch2,
+                                            ) {
+                                                // The walk's own dead-end test, so a chain dropped
+                                                // here is one the walk would have walked to no effect.
+                                                // Pruning stays with the walk: a grandchild that is
+                                                // pruned but ends a pattern still reports.
+                                                let gnode = &trie[grand as usize];
+                                                let continues = j + 2 < text_len
+                                                    && gnode.has_matching_edge_grapheme(
+                                                        graphemes.gs_text((j + 2) as usize),
+                                                    );
+                                                if !gnode.output.is_empty() || continues {
+                                                    walk_saturated(
+                                                        &mut best,
+                                                        grand,
+                                                        j + 2,
+                                                        j + 2,
+                                                        child_pen,
+                                                        edits + 1,
+                                                        child_counts,
+                                                        start_byte,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if live_at!(next_node, penalties + penalty, j + 1) {
+                                    queue.push(State {
+                                        node: next_node,
+                                        j: j + 1,
+                                        matched_end: j + 1,
+                                        penalties: penalties + penalty,
+                                        edits: edits + 1,
+                                        packed_counts: packed_counts + 0x1_0000,
+                                        #[cfg(debug_assertions)]
+                                        notes,
+                                    });
+                                }
+                            }
+
+                            //
+                            // 1b) Multi-character mappings (opt-in; e.g. "æ"↔"ae", "ks"↔"x")
+                            //
+                            // Compiled out entirely when `MAPPINGS` is false (the common case), so the hot
+                            // loop is unchanged for callers without mappings. Each precomputed mapping
+                            // consumes a fixed haystack grapheme sequence and jumps to the node the
+                            // mapping's pattern-side reaches, counting as one substitution.
+                            if MAPPINGS && let Some(mapping_transitions) = self.mappings.get(&node)
+                            {
+                                for mt in mapping_transitions {
+                                    // A mapping's haystack side is a handful of graphemes at most.
+                                    let hlen = mt.haystack.len() as u32;
+                                    if j + hlen > text_len {
+                                        continue;
+                                    }
+                                    let hay_matches =
+                                        mt.haystack.iter().enumerate().all(|(k, g)| {
+                                            graphemes.gs_text(j as usize + k) == g.as_ref()
+                                        });
+                                    if !hay_matches {
+                                        continue;
+                                    }
+                                    let new_penalties = penalties + mt.penalty;
+                                    if new_penalties > max_penalties {
+                                        continue;
+                                    }
+                                    #[cfg(debug_assertions)]
+                                    let mut notes = notes.clone();
+                                    #[cfg(debug_assertions)]
+                                    notes.push(format!(
+                                        "map {:?} (pen={:.2}) (subst->{}, edits->{})",
+                                        mt.haystack,
+                                        mt.penalty,
+                                        ((packed_counts >> 16) & 0xFF) + 1,
+                                        edits + 1
+                                    ));
+                                    if live_at!(mt.next, new_penalties, j + hlen) {
+                                        queue.push(State {
+                                            node: mt.next,
+                                            j: j + hlen,
+                                            matched_end: j + hlen,
+                                            penalties: new_penalties,
+                                            edits: edits + 1,
+                                            packed_counts: packed_counts + 0x1_0000,
+                                            #[cfg(debug_assertions)]
+                                            notes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        //
+                        // 2) Swap (transposition of two neighboring graphemes)
+                        //
+                        // Fast-path edit-limit check before the transition lookups: for 1-edit
+                        // search, most non-root states have edits >= MAX_EDITS_FAST, so the
+                        // two gs_find_transition calls below would be wasted work. The const
+                        // generic lets the compiler dead-code the outer guard for the slow
+                        // path (MAX_EDITS_FAST == 255) and eliminate the inner guard for the
+                        // fast path.
+                        if j + 1 < text_len
+                            && pen.swap <= remaining
+                            && (MAX_EDITS_FAST == 255 || edits < MAX_EDITS_FAST)
+                        {
+                            // Reuse next_ch_opt when available (1-edit: always Some here);
+                            // fall back to gs_first_char for multi-edit where is_last_edit is false.
+                            let next_ch = match next_ch_opt {
+                                Some(ch) => ch,
+                                None => text_chars[(j + 1) as usize],
+                            };
+                            if let Some(node2) = if char_edges {
+                                node_ref
+                                    .find_transition_char_no_mappings(next_ch)
+                                    .and_then(|x| {
+                                        trie[x as usize]
+                                            .find_transition_char_no_mappings(current_ch)
+                                    })
+                            } else {
+                                graphemes
+                                    .gs_find_transition(node_ref, (j + 1) as usize, next_ch)
+                                    .and_then(|x| {
+                                        graphemes.gs_find_transition(
+                                            &self.nodes[x as usize],
+                                            j as usize,
+                                            current_ch,
+                                        )
+                                    })
+                            } && (MAX_EDITS_FAST != 255
+                                || profile.within_limits_swap_ahead(
+                                    profile.get_node_limits(node2),
+                                    edits,
+                                    (packed_counts >> 24) as NumEdits,
+                                ))
+                            {
+                                #[cfg(debug_assertions)]
+                                let mut notes = notes.clone();
+                                #[cfg(debug_assertions)]
+                                notes.push(format!(
+                                    "swap a:{current_ch:?} b:{next_ch:?} (swaps->{}, edits->{})",
+                                    ((packed_counts >> 24) & 0xFF) + 1,
+                                    edits + 1
+                                ));
+                                if inline_saturated {
+                                    // Spends the budget, so the child cannot edit again: walk it here.
+                                    // A swap consumes two text graphemes, so it resumes two positions
+                                    // on.
+                                    walk_saturated(
+                                        &mut best,
+                                        node2,
+                                        j + 2,
+                                        j + 2,
+                                        penalties + pen.swap,
+                                        edits + 1,
+                                        packed_counts + 0x100_0000,
+                                        start_byte,
+                                    );
+                                } else if live_at!(node2, penalties + pen.swap, j + 2) {
+                                    queue.push(State {
+                                        node: node2,
+                                        j: j + 2,
+                                        matched_end: j + 2,
+                                        penalties: penalties + pen.swap,
+                                        edits: edits + 1,
+                                        packed_counts: packed_counts + 0x100_0000,
+                                        #[cfg(debug_assertions)]
+                                        notes,
+                                    });
+                                }
+                            }
+                        }
+
+                        //
+                        // 3a) Insertion (skip a haystack character)
+                        //
+                        if aligned
+                            && pen.insertion <= remaining
+                            && if MAX_EDITS_FAST == 255 {
+                                profile.within_limits_insertion_ahead(
+                                    node_limits,
+                                    edits,
+                                    (packed_counts & 0xFF) as NumEdits,
+                                )
+                            } else {
+                                edits < MAX_EDITS_FAST
+                            }
+                            && !(last_ins
+                                && output.is_empty()
+                                && next_gs.is_none_or(|g| !node_ref.has_matching_edge_grapheme(g)))
+                        {
+                            #[cfg(debug_assertions)]
+                            let mut notes = notes.clone();
+                            #[cfg(debug_assertions)]
+                            notes.push(format!(
+                                "ins {:?} (ins->{} , edits->{})",
+                                graphemes.gs_text(j as usize),
+                                (packed_counts & 0xFF) + 1,
+                                edits + 1
+                            ));
+                            if inline_saturated {
+                                // Spends the budget, so the child cannot edit again: walk it here.
+                                // The node and `matched_end` carry over unchanged — an insertion skips
+                                // a *text* grapheme, not a pattern one — so the walk resumes on the
+                                // same pattern at the next text position.
+                                walk_saturated(
+                                    &mut best,
+                                    node,
+                                    j + 1,
+                                    matched_end,
+                                    penalties + pen.insertion,
+                                    edits + 1,
+                                    packed_counts + 1,
+                                    start_byte,
+                                );
+                            } else if live_at!(node, penalties + pen.insertion, j + 1) {
+                                queue.push(State {
+                                    node,
+                                    j: j + 1,
+                                    matched_end,
+                                    penalties: penalties + pen.insertion,
+                                    edits: edits + 1,
+                                    packed_counts: packed_counts + 1,
+                                    #[cfg(debug_assertions)]
+                                    notes,
+                                });
+                            }
                         }
                     }
 
-                    // Substitutions require scanning every outgoing edge, so only do so when a
-                    // substitution is still within limits. When it is not, the exact lookup above
-                    // already covered the only reachable transition.
-                    let subst_ok = if MAX_EDITS_FAST == 255 {
-                        profile.within_limits_subst(
-                            node_limits,
-                            edits,
-                            (packed_counts >> 16) as NumEdits,
-                        )
-                    } else {
-                        edits < MAX_EDITS_FAST
-                    };
-                    if subst_ok {
-                        // `current_ch` was already computed above from `gs_first_char(j)`.
+                    //
+                    // 3b) Deletion (skip a pattern character) — always, even if j == len
+                    //
+                    if pen.deletion <= remaining
+                        && if MAX_EDITS_FAST == 255 {
+                            profile.within_limits_deletion_ahead(
+                                node_limits,
+                                edits,
+                                ((packed_counts >> 8) & 0xFF) as NumEdits,
+                            )
+                        } else {
+                            edits < MAX_EDITS_FAST
+                        }
+                    {
+                        // At the last edit level the child state can only do exact match
+                        // and output check. If the child has no output and no edge matching
+                        // the current text char, it's a dead end — skip the push to avoid
+                        // wasted pop+dedup+find_transition work.
+                        let current_ch_opt = if last_del && j < text_len {
+                            Some(current_ch)
+                        } else {
+                            None
+                        };
+                        let current_gs = current_ch_opt.map(|_| graphemes.gs_text(j as usize));
                         for edge in edges {
-                            let next_node = edge.next();
-                            // Skip the exact transition (already enqueued above). Its target is
-                            // reached with zero penalty and no extra edit, so any edge leading to
-                            // the same node — possible after minimisation merges siblings — is
-                            // strictly dominated by it and needs no substitution branch.
-                            if Some(next_node) == exact_next {
-                                continue;
-                            }
-                            // substitution
-                            let sim = similarity_of(similarity, edge.first_char, current_ch);
-                            // Weakest-link floor: reject a too-dissimilar character outright.
-                            if sim < min_symbol_similarity {
-                                continue;
-                            }
-                            let penalty = pen.substitution * (1.0 - sim);
-
-                            // Skip substitutions that would push the state past the global ceiling.
-                            if penalty > remaining {
-                                continue;
-                            }
-
-                            // Dead-end filter: at the last edit level, the child state can
-                            // only do exact match and output check. If the child has no
-                            // output and no edge matching text[j+1], skip the push.
-                            if last_sub {
-                                let child = &trie[next_node as usize];
+                            let next_node2 = edge.next();
+                            if last_del {
+                                let child = &self.nodes[next_node2 as usize];
                                 if child.output.is_empty()
-                                    && next_gs.is_none_or(|g| !child.has_matching_edge_grapheme(g))
+                                    && current_gs
+                                        .is_none_or(|g| !child.has_matching_edge_grapheme(g))
                                 {
                                     continue;
                                 }
                             }
-
-                            trace!(
-                                "  subst {:>8?} ─sub→ {current_ch:?} \
-                                 node={}  sim={:.2} pen={:.2} edits->{}",
-                                edge.first_char,
-                                next_node,
-                                sim,
-                                penalty,
-                                edits + 1
-                            );
+                            trace!("  delete to node={next_node2} penalty={:.2}", pen.deletion);
                             #[cfg(debug_assertions)]
                             let mut notes = notes.clone();
                             #[cfg(debug_assertions)]
-                            notes.push(format!("sub {:?} -> {current_ch:?} (sim={sim:.2}, pen={penalty:.2}) (subst->{}, edits->{})", edge.first_char, ((packed_counts >> 16) & 0xFF) + 1, edits + 1));
-
+                            notes.push(format!(
+                                "edge_g2 {:?} (del->{:?})",
+                                edge.first_char,
+                                ((packed_counts >> 8) & 0xFF) + 1
+                            ));
                             if inline_saturated {
-                                // Spends the budget, so the child cannot edit again. Rather than
-                                // hand the child straight to the walk, take its one guaranteed exact
-                                // step here and test the *grandchild* for liveness first.
+                                // Spends the budget, so the child cannot edit again. `j` and
+                                // `matched_end` are carried over unchanged -- a deletion skips a
+                                // *pattern* grapheme, not a text one -- so the walk starts at the
+                                // parent's position. Two-step liveness, as in the substitution loop.
                                 //
-                                // Measured on 500 patterns, chains run 2.04 steps: the dead-end
-                                // filter above guarantees the child's step succeeds, and the step
-                                // after it misses 96% of the time. Left to the walk, every one of
-                                // those dead grandchildren was still loaded, pruned and
-                                // report-checked only to be discarded. A dead-end test here costs one
-                                // load and one compare instead.
-                                let child_pen = penalties + penalty;
-                                let child_counts = packed_counts + 0x1_0000;
-                                let child = &trie[next_node as usize];
+                                // At this budget `j` and `matched_end` are in fact the same value:
+                                // every unsaturated state is either the window's root or reached from
+                                // it by exact transitions only, and both set `matched_end = j`. So
+                                // passing `j` would behave identically, and does -- deliberately not
+                                // asserted, since there is nothing to assert. `matched_end` is passed
+                                // because it is what the child actually carries, so this stays correct
+                                // if that invariant ever stops holding.
+                                let child_pen = penalties + pen.deletion;
+                                let child_counts = packed_counts + 0x100;
+                                let child = &trie[next_node2 as usize];
                                 if child_pen
                                     <= child.prune_len
                                         - child.prune_len_over_weight * similarity_threshold
@@ -1813,34 +2220,28 @@ impl FuzzyAhoCorasick {
                                             &mut best,
                                             &child.output,
                                             start_byte,
-                                            j + 1,
+                                            matched_end,
                                             child_pen,
                                             edits + 1,
                                             child_counts,
                                         );
                                     }
-                                    if j + 1 < text_len {
-                                        let ch2 = text_chars[(j + 1) as usize];
-                                        if let Some(grand) = graphemes.gs_find_transition(
-                                            child,
-                                            (j + 1) as usize,
-                                            ch2,
-                                        ) {
-                                            // The walk's own dead-end test, so a chain dropped
-                                            // here is one the walk would have walked to no effect.
-                                            // Pruning stays with the walk: a grandchild that is
-                                            // pruned but ends a pattern still reports.
+                                    if j < text_len {
+                                        let ch2 = text_chars[j as usize];
+                                        if let Some(grand) =
+                                            graphemes.gs_find_transition(child, j as usize, ch2)
+                                        {
                                             let gnode = &trie[grand as usize];
-                                            let continues = j + 2 < text_len
+                                            let continues = j + 1 < text_len
                                                 && gnode.has_matching_edge_grapheme(
-                                                    graphemes.gs_text((j + 2) as usize),
+                                                    graphemes.gs_text((j + 1) as usize),
                                                 );
                                             if !gnode.output.is_empty() || continues {
                                                 walk_saturated(
                                                     &mut best,
                                                     grand,
-                                                    j + 2,
-                                                    j + 2,
+                                                    j + 1,
+                                                    j + 1,
                                                     child_pen,
                                                     edits + 1,
                                                     child_counts,
@@ -1850,322 +2251,28 @@ impl FuzzyAhoCorasick {
                                         }
                                     }
                                 }
-                            } else if live_at(next_node, penalties + penalty, j + 1) {
+                            } else if live_at!(next_node2, penalties + pen.deletion, j) {
                                 queue.push(State {
-                                    node: next_node,
-                                    j: j + 1,
-                                    matched_end: j + 1,
-                                    penalties: penalties + penalty,
+                                    node: next_node2,
+                                    j,
+                                    matched_end,
+                                    penalties: penalties + pen.deletion,
                                     edits: edits + 1,
-                                    packed_counts: packed_counts + 0x1_0000,
-                                    #[cfg(debug_assertions)]
-                                    notes,
-                                });
-                            }
-                        }
-
-                        //
-                        // 1b) Multi-character mappings (opt-in; e.g. "æ"↔"ae", "ks"↔"x")
-                        //
-                        // Compiled out entirely when `MAPPINGS` is false (the common case), so the hot
-                        // loop is unchanged for callers without mappings. Each precomputed mapping
-                        // consumes a fixed haystack grapheme sequence and jumps to the node the
-                        // mapping's pattern-side reaches, counting as one substitution.
-                        if MAPPINGS && let Some(mapping_transitions) = self.mappings.get(&node) {
-                            for mt in mapping_transitions {
-                                // A mapping's haystack side is a handful of graphemes at most.
-                                let hlen = mt.haystack.len() as u32;
-                                if j + hlen > text_len {
-                                    continue;
-                                }
-                                let hay_matches =
-                                    mt.haystack.iter().enumerate().all(|(k, g)| {
-                                        graphemes.gs_text(j as usize + k) == g.as_ref()
-                                    });
-                                if !hay_matches {
-                                    continue;
-                                }
-                                let new_penalties = penalties + mt.penalty;
-                                if new_penalties > max_penalties {
-                                    continue;
-                                }
-                                #[cfg(debug_assertions)]
-                                let mut notes = notes.clone();
-                                #[cfg(debug_assertions)]
-                                notes.push(format!(
-                                    "map {:?} (pen={:.2}) (subst->{}, edits->{})",
-                                    mt.haystack,
-                                    mt.penalty,
-                                    ((packed_counts >> 16) & 0xFF) + 1,
-                                    edits + 1
-                                ));
-                                if live_at(mt.next, new_penalties, j + hlen) {
-                                    queue.push(State {
-                                        node: mt.next,
-                                        j: j + hlen,
-                                        matched_end: j + hlen,
-                                        penalties: new_penalties,
-                                        edits: edits + 1,
-                                        packed_counts: packed_counts + 0x1_0000,
-                                        #[cfg(debug_assertions)]
-                                        notes,
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    //
-                    // 2) Swap (transposition of two neighboring graphemes)
-                    //
-                    // Fast-path edit-limit check before the transition lookups: for 1-edit
-                    // search, most non-root states have edits >= MAX_EDITS_FAST, so the
-                    // two gs_find_transition calls below would be wasted work. The const
-                    // generic lets the compiler dead-code the outer guard for the slow
-                    // path (MAX_EDITS_FAST == 255) and eliminate the inner guard for the
-                    // fast path.
-                    if j + 1 < text_len
-                        && pen.swap <= remaining
-                        && (MAX_EDITS_FAST == 255 || edits < MAX_EDITS_FAST)
-                    {
-                        // Reuse next_ch_opt when available (1-edit: always Some here);
-                        // fall back to gs_first_char for multi-edit where is_last_edit is false.
-                        let next_ch = match next_ch_opt {
-                            Some(ch) => ch,
-                            None => text_chars[(j + 1) as usize],
-                        };
-                        if let Some(node2) = if char_edges {
-                            node_ref
-                                .find_transition_char_no_mappings(next_ch)
-                                .and_then(|x| {
-                                    trie[x as usize].find_transition_char_no_mappings(current_ch)
-                                })
-                        } else {
-                            graphemes
-                                .gs_find_transition(node_ref, (j + 1) as usize, next_ch)
-                                .and_then(|x| {
-                                    graphemes.gs_find_transition(
-                                        &self.nodes[x as usize],
-                                        j as usize,
-                                        current_ch,
-                                    )
-                                })
-                        } && (MAX_EDITS_FAST != 255
-                            || profile.within_limits_swap_ahead(
-                                profile.get_node_limits(node2),
-                                edits,
-                                (packed_counts >> 24) as NumEdits,
-                            ))
-                        {
-                            #[cfg(debug_assertions)]
-                            let mut notes = notes.clone();
-                            #[cfg(debug_assertions)]
-                            notes.push(format!(
-                                "swap a:{current_ch:?} b:{next_ch:?} (swaps->{}, edits->{})",
-                                ((packed_counts >> 24) & 0xFF) + 1,
-                                edits + 1
-                            ));
-                            if inline_saturated {
-                                // Spends the budget, so the child cannot edit again: walk it here.
-                                // A swap consumes two text graphemes, so it resumes two positions
-                                // on.
-                                walk_saturated(
-                                    &mut best,
-                                    node2,
-                                    j + 2,
-                                    j + 2,
-                                    penalties + pen.swap,
-                                    edits + 1,
-                                    packed_counts + 0x100_0000,
-                                    start_byte,
-                                );
-                            } else if live_at(node2, penalties + pen.swap, j + 2) {
-                                queue.push(State {
-                                    node: node2,
-                                    j: j + 2,
-                                    matched_end: j + 2,
-                                    penalties: penalties + pen.swap,
-                                    edits: edits + 1,
-                                    packed_counts: packed_counts + 0x100_0000,
+                                    packed_counts: packed_counts + 0x100,
                                     #[cfg(debug_assertions)]
                                     notes,
                                 });
                             }
                         }
                     }
-
-                    //
-                    // 3a) Insertion (skip a haystack character)
-                    //
-                    if aligned
-                        && pen.insertion <= remaining
-                        && if MAX_EDITS_FAST == 255 {
-                            profile.within_limits_insertion_ahead(
-                                node_limits,
-                                edits,
-                                (packed_counts & 0xFF) as NumEdits,
-                            )
-                        } else {
-                            edits < MAX_EDITS_FAST
-                        }
-                        && !(last_ins
-                            && output.is_empty()
-                            && next_gs.is_none_or(|g| !node_ref.has_matching_edge_grapheme(g)))
-                    {
-                        #[cfg(debug_assertions)]
-                        let mut notes = notes.clone();
-                        #[cfg(debug_assertions)]
-                        notes.push(format!(
-                            "ins {:?} (ins->{} , edits->{})",
-                            graphemes.gs_text(j as usize),
-                            (packed_counts & 0xFF) + 1,
-                            edits + 1
-                        ));
-                        if inline_saturated {
-                            // Spends the budget, so the child cannot edit again: walk it here.
-                            // The node and `matched_end` carry over unchanged — an insertion skips
-                            // a *text* grapheme, not a pattern one — so the walk resumes on the
-                            // same pattern at the next text position.
-                            walk_saturated(
-                                &mut best,
-                                node,
-                                j + 1,
-                                matched_end,
-                                penalties + pen.insertion,
-                                edits + 1,
-                                packed_counts + 1,
-                                start_byte,
-                            );
-                        } else if live_at(node, penalties + pen.insertion, j + 1) {
-                            queue.push(State {
-                                node,
-                                j: j + 1,
-                                matched_end,
-                                penalties: penalties + pen.insertion,
-                                edits: edits + 1,
-                                packed_counts: packed_counts + 1,
-                                #[cfg(debug_assertions)]
-                                notes,
-                            });
-                        }
-                    }
                 }
-
-                //
-                // 3b) Deletion (skip a pattern character) — always, even if j == len
-                //
-                if pen.deletion <= remaining
-                    && if MAX_EDITS_FAST == 255 {
-                        profile.within_limits_deletion_ahead(
-                            node_limits,
-                            edits,
-                            ((packed_counts >> 8) & 0xFF) as NumEdits,
-                        )
-                    } else {
-                        edits < MAX_EDITS_FAST
-                    }
-                {
-                    // At the last edit level the child state can only do exact match
-                    // and output check. If the child has no output and no edge matching
-                    // the current text char, it's a dead end — skip the push to avoid
-                    // wasted pop+dedup+find_transition work.
-                    let current_ch_opt = if last_del && j < text_len {
-                        Some(current_ch)
-                    } else {
-                        None
-                    };
-                    let current_gs = current_ch_opt.map(|_| graphemes.gs_text(j as usize));
-                    for edge in edges {
-                        let next_node2 = edge.next();
-                        if last_del {
-                            let child = &self.nodes[next_node2 as usize];
-                            if child.output.is_empty()
-                                && current_gs.is_none_or(|g| !child.has_matching_edge_grapheme(g))
-                            {
-                                continue;
-                            }
-                        }
-                        trace!("  delete to node={next_node2} penalty={:.2}", pen.deletion);
-                        #[cfg(debug_assertions)]
-                        let mut notes = notes.clone();
-                        #[cfg(debug_assertions)]
-                        notes.push(format!(
-                            "edge_g2 {:?} (del->{:?})",
-                            edge.first_char,
-                            ((packed_counts >> 8) & 0xFF) + 1
-                        ));
-                        if inline_saturated {
-                            // Spends the budget, so the child cannot edit again. `j` and
-                            // `matched_end` are carried over unchanged -- a deletion skips a
-                            // *pattern* grapheme, not a text one -- so the walk starts at the
-                            // parent's position. Two-step liveness, as in the substitution loop.
-                            //
-                            // At this budget `j` and `matched_end` are in fact the same value:
-                            // every unsaturated state is either the window's root or reached from
-                            // it by exact transitions only, and both set `matched_end = j`. So
-                            // passing `j` would behave identically, and does -- deliberately not
-                            // asserted, since there is nothing to assert. `matched_end` is passed
-                            // because it is what the child actually carries, so this stays correct
-                            // if that invariant ever stops holding.
-                            let child_pen = penalties + pen.deletion;
-                            let child_counts = packed_counts + 0x100;
-                            let child = &trie[next_node2 as usize];
-                            if child_pen
-                                <= child.prune_len
-                                    - child.prune_len_over_weight * similarity_threshold
-                            {
-                                if !child.output.is_empty() {
-                                    rctx.report::<MAX_EDITS_FAST>(
-                                        &mut best,
-                                        &child.output,
-                                        start_byte,
-                                        matched_end,
-                                        child_pen,
-                                        edits + 1,
-                                        child_counts,
-                                    );
-                                }
-                                if j < text_len {
-                                    let ch2 = text_chars[j as usize];
-                                    if let Some(grand) =
-                                        graphemes.gs_find_transition(child, j as usize, ch2)
-                                    {
-                                        let gnode = &trie[grand as usize];
-                                        let continues = j + 1 < text_len
-                                            && gnode.has_matching_edge_grapheme(
-                                                graphemes.gs_text((j + 1) as usize),
-                                            );
-                                        if !gnode.output.is_empty() || continues {
-                                            walk_saturated(
-                                                &mut best,
-                                                grand,
-                                                j + 1,
-                                                j + 1,
-                                                child_pen,
-                                                edits + 1,
-                                                child_counts,
-                                                start_byte,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        } else if live_at(next_node2, penalties + pen.deletion, j) {
-                            queue.push(State {
-                                node: next_node2,
-                                j,
-                                matched_end,
-                                penalties: penalties + pen.deletion,
-                                edits: edits + 1,
-                                packed_counts: packed_counts + 0x100,
-                                #[cfg(debug_assertions)]
-                                notes,
-                            });
-                        }
-                    }
-                }
+                break;
             }
 
+            if bound_pending {
+                unbounded_windows += 1;
+                unbounded_states += queue.len();
+            }
             // Automatic beam: accumulate the states this window expanded and, once the running total
             // crosses the budget, beam the frontier for all remaining windows. Checked per window
             // (not per state) so the exact default path carries no hot-loop cost. `queue.len()` is
