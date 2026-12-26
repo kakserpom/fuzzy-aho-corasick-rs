@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-26
+
 Search results are unchanged.
 
 ### Changed
@@ -44,11 +46,14 @@ Search results are unchanged.
 
   On the name-screening workload of 0.8.4 (Russian names, Cyrillic and transliterated,
   per-pattern limits of three edits and more at threshold 0.6), against 0.8.4: `SharedSearch`
-  1.8x, one automaton per record 2.5x, an automaton of 300 to 3000 surnames 3.7-4.5x, of 20k
-  1.8x; a 70k-grapheme document against 300 surnames 11x, against one record's automaton 4.7x.
-  A fixed budget of three edits 2.2-2.7x, of two 1.3-1.5x. Strict limits 1.1-1.8x. Building the
-  20k automaton 1.26x. The crate's benchmarks: `edits(2)` at threshold 0.6 1.36x, the others
-  within the 3% that code placement moves them by.
+  2.0x, one automaton per record 2.4x, an automaton of 300 to 1000 surnames 4.0-4.4x, of 20k
+  2.0x; a 70k-grapheme document against 300 surnames 18x. A fixed budget of three edits 3.0x,
+  of two 1.5x. Strict limits on small automata 1.1-1.2x. Building 1.3-1.55x. Three cases are
+  1.5-3% slower: a budget of one edit, the crate's `basic` benchmark, and strict limits on the
+  20k automaton.
+
+  In the application that workload is modelled on, where this crate was a third of a query, a
+  query is 1.2x faster and the process takes 40% less memory once loaded.
 
 ## [0.8.4] - 2026-12-26
 
