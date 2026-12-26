@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Search results are unchanged.
+
+### Changed
+
+- **The bound's table leaves out the rows no state can be at.** Under edit limits that are tight
+  beside the patterns, most nodes of an automaton are out of reach of a given text: no state gets
+  to them, or none completes a pattern from them, within the edits the patterns allow. Two passes
+  of bit operations tell which before the table is filled -- the positions a state can be at at a
+  node by the edits made, from the root, and those a pattern can be completed from by the edits
+  left, from the patterns' ends -- and a node where the two do not meet is not filled, and drops
+  the state that comes to it. A vocabulary of 226 phrases of up to 59 letters under three edits,
+  searched in names of some 22 letters, had 57 of its 2,457 rows left to fill, and the search is
+  3.6x faster; 300 surnames under two edits 2.25x and under three 1.7x, 20,000 surnames 1.9x.
+  For texts of up to 127 graphemes and limits of up to seven edits, and where the nodes within
+  reach of any text are few of the automaton -- otherwise the table is filled as before, in the
+  same time.
+- **A search is gated on a cap that is set beside a total.** With both -- `edits(3)` and
+  `substitutions(1)` -- a match was always held to both, but the search went on with states the
+  total alone allowed, and dropped their matches at the end. It now stops them where they pass
+  the cap.
+
+### Documentation
+
+- `FuzzyLimits::edits` says that a per-type cap set beside it holds too, which it always did.
+- The book's page on the internals describes the completion bound that took the place of the
+  letters bound in 0.8.5.
+
 ## [0.8.5] - 2026-12-26
 
 Search results are unchanged.

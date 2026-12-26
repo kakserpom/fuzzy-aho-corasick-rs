@@ -43,14 +43,23 @@ Several mechanisms keep the exponential-looking exploration in check:
   without deletions, which cost more than the tolerance its extra length adds, so near the end of
   the haystack the ceiling is that of a shorter pattern. (Not with mappings, which let several
   pattern graphemes take one of the haystack's.)
-- **The letters bound.** A letter of a pattern that the rest of the haystack has none of is deleted
-  or substituted, whichever way the match goes on. So before the search, for each node and each
-  distinct set of letters the haystack's suffixes lack, the most a state there can have spent is
-  worked out: what a pattern completed from the node tolerates, less what its remaining absent
-  letters cost at least. A state over that amount is dropped when it comes to be expanded. The
-  table takes time in proportion to the automaton, so it is made for searches that may make two
-  edits or more over an automaton small beside the haystack; for single-`char` edges and an ASCII
-  haystack, and not with a beam.
+- **The completion bound.** Before a search that may make two edits or more, the most a state
+  can have spent and still complete a match is worked out for every node and position of the
+  haystack: what a pattern below the node tolerates, less the least its remaining graphemes cost
+  to match from there. It is the search's own recurrence — delete, substitute, swap, insert — run
+  backwards over the trie, a row per node and a column per position, so a state over that amount
+  reaches no match whatever it does, and is dropped. The table costs a pass over the automaton,
+  so it is filled up front when the automaton is small beside the haystack, and otherwise once
+  the search has shown that it expands enough states to pay for it; a long haystack has it a
+  stretch at a time. Not with mappings, and not with a beam.
+- **Rows no state can be at.** Under edit limits that are tight beside the patterns — three edits
+  on a phrase of thirty letters — most of the automaton is out of reach of any given haystack.
+  Two passes of bit operations tell which: one from the root, of the positions a state can be at
+  at each node by the number of edits made, and one back from the ends of the patterns, of the
+  positions a pattern can be completed from by the edits left. A node where the two do not meet
+  within the limits is on the way of no match: its row of the table is not filled, and a state
+  that comes to it is dropped. For haystacks of up to 127 graphemes and limits of up to seven
+  edits.
 - **Push-time guards.** A child state is tested against its own node's ceiling before it is
   enqueued, so a state that could only be dropped never reaches the queue or the visited-set. At
   the last edit level, a *dead-end filter* additionally skips pushes whose child node can neither

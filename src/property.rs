@@ -332,15 +332,18 @@ fn search_matches_reference_with_per_pattern_limits() {
         let n_patterns = 2 + rng.below(3);
         let word_len = 1 + rng.below(4);
 
-        // A random limit set: either a total budget, or per-type caps with some left unset.
+        // A random limit set: a total budget, per-type caps with some left unset, or both -- a
+        // cap holds under a total too.
         let random_limits = |rng: &mut Rng| {
             let mut lim = FuzzyLimits::new();
             let mut ref_lim = RefLimits::default();
-            if rng.below(2) == 0 {
-                let n = rng.below(3) as u8;
+            let kind = rng.below(3);
+            if kind != 1 {
+                let n = (rng.below(3) + usize::from(kind == 2)) as u8;
                 lim = lim.edits(n);
                 ref_lim.max_edits = Some(n);
-            } else {
+            }
+            if kind != 0 {
                 let cap = |rng: &mut Rng| match rng.below(3) {
                     0 => None,
                     n => Some(n as u8 - 1),
@@ -460,32 +463,60 @@ fn search_matches_reference_with_per_pattern_limits() {
 /// The other sweeps search texts of a few graphemes, which a pattern mostly spans.
 #[test]
 fn search_matches_reference_on_a_text_of_several_words() {
+    // One table for the text, or one for a few positions of it at a time, as a long text has:
+    // filled again as the windows pass, and knowing nothing past its last position.
+    let stretches = [None, Some((2, 1)), Some((4, 2)), Some((7, 3))];
+    reference_on_words(0x0005_EED0_F5E7_E4A1, 150, 3, &stretches);
+}
+
+/// The same on a text of more positions than a word has bits: the nodes a state can be at are
+/// told with a bit a position (`reachable` in `search.rs`), in two words for such a text.
+#[test]
+fn search_matches_reference_on_a_text_of_many_words() {
+    reference_on_words(0x0A11_0FA7_E875_0B17, 40, 14, &[None]);
+}
+
+/// `cases` texts of `least_words` words or a few more, searched for words under limits of their
+/// own, with the bound's table over each of the `stretches` in turn (`BOUND_STRETCH`).
+fn reference_on_words(
+    seed: u64,
+    cases: u32,
+    least_words: usize,
+    stretches: &[Option<(usize, usize)>],
+) {
     use crate::search::{BOUND_FILLS, BOUND_STRETCH};
     const ALPHABET: &[char] = &['a', 'b', 'c', 'd', 'e', 'x', 'y'];
-    const CASES: u32 = 150;
 
     let fx = Fixture::new();
-    let mut rng = Rng(0x0005_EED0_F5E7_E4A1);
+    let mut rng = Rng(seed);
     BOUND_FILLS.with(|fills| fills.set(0));
 
-    for case in 0..CASES {
-        // One table for the text, or one for a few positions of it at a time, as a long text
-        // has: filled again as the windows pass, and knowing nothing past its last position.
-        let stretch = [None, Some((2, 1)), Some((4, 2)), Some((7, 3))][rng.below(4)];
+    for case in 0..cases {
+        let stretch = stretches[rng.below(stretches.len())];
         BOUND_STRETCH.with(|s| s.set(stretch));
         let threshold = [0.3f32, 0.5, 0.6][rng.below(3)];
         let n_patterns = 2 + rng.below(4);
         let patterns: Vec<String> = (0..n_patterns)
             .map(|_| {
-                let len = 2 + rng.below(6);
+                let len = 2 + rng.below(9);
                 seq(ALPHABET, &mut rng, len)
             })
             .collect();
         // Each pattern with limits of its own, which is what takes the search to the limits path.
         let limits: Vec<FuzzyLimits> = (0..n_patterns)
-            .map(|_| match rng.below(3) {
+            .map(|_| match rng.below(6) {
                 0 => FuzzyLimits::new().edits(3),
                 1 => FuzzyLimits::new().edits(4),
+                // Tight ones beside the loose: few of a tight pattern's nodes are within reach.
+                3 => FuzzyLimits::new().edits(1),
+                4 => FuzzyLimits::new().edits(2),
+                // A total and caps under it, some of them none at all.
+                2 => FuzzyLimits::new()
+                    .edits(3)
+                    .insertions(rng.below(3) as u8)
+                    .deletions(rng.below(3) as u8)
+                    .substitutions(rng.below(2) as u8)
+                    .swaps(rng.below(2) as u8),
                 _ => FuzzyLimits::new()
                     .insertions(2)
                     .deletions(1 + rng.below(2) as u8)
@@ -494,7 +525,7 @@ fn search_matches_reference_on_a_text_of_several_words() {
             })
             .collect();
         // Words that are patterns, patterns with a letter changed, or neither.
-        let words = 3 + rng.below(3);
+        let words = least_words + rng.below(3);
         let mut text = String::new();
         for word in 0..words {
             if word > 0 {
@@ -563,8 +594,8 @@ fn search_matches_reference_on_a_text_of_several_words() {
 
     let fills = BOUND_FILLS.with(std::cell::Cell::get);
     assert!(
-        fills > u64::from(CASES) / 2,
-        "the bound was filled in only {fills} of {CASES} cases, so this test proved little"
+        fills > u64::from(cases) / 2,
+        "the bound was filled in only {fills} of {cases} cases, so this test proved little"
     );
 }
 

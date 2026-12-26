@@ -2634,3 +2634,128 @@ fn a_letter_the_rest_of_the_text_lacks_is_still_deleted_or_substituted() {
         }
     }
 }
+
+/// A cap on one kind of edit holds under a total budget that is larger: the total does not
+/// lift it.
+#[test]
+fn a_cap_on_a_kind_of_edit_holds_under_a_total() {
+    let whole = |limits: &FuzzyLimits, text: &str| {
+        let engine = FuzzyAhoCorasickBuilder::new()
+            .fuzzy(limits.clone())
+            .build(["abcdefgh"]);
+        let per_pattern =
+            FuzzyAhoCorasickBuilder::new().build([Pattern::from("abcdefgh").fuzzy(limits.clone())]);
+        let opts = SearchOptions::new().threshold(0.5);
+        let found = |engine: &FuzzyAhoCorasick| {
+            engine
+                .search(text, &opts)
+                .unwrap()
+                .iter()
+                .any(|m| m.start == 0 && m.end == text.len())
+        };
+        let (is, is_per_pattern) = (found(&engine), found(&per_pattern));
+        assert_eq!(is, is_per_pattern, "{limits:?} {text:?}");
+        is
+    };
+    let one_substitution = FuzzyLimits::new().edits(2).substitutions(1);
+    // One substitution, and with it a deletion or an insertion: within both.
+    assert!(whole(&one_substitution, "abxdefgh"));
+    assert!(whole(&one_substitution, "abxdefh"));
+    assert!(whole(&one_substitution, "abxdefgzh"));
+    // Two are within the total and over the cap (and no two other edits make them).
+    assert!(!whole(&one_substitution, "abxdefyh"));
+    assert!(whole(&FuzzyLimits::new().edits(2), "abxdefyh"));
+    // Likewise a swap that the cap leaves none of.
+    assert!(whole(&FuzzyLimits::new().edits(1), "bacdefgh"));
+    assert!(!whole(&FuzzyLimits::new().edits(1).swaps(0), "bacdefgh"));
+}
+
+/// Two graphemes swapped are matched from the node before them to the one after, over a node
+/// that no state may get to: here the `c` after `ab`, which the text has a `d` in the place of,
+/// under limits that allow a swap and nothing else. What tells the nodes a state can be at
+/// (`reachable` in `search.rs`) has to go on below it all the same.
+#[test]
+fn a_swap_goes_over_a_node_no_state_gets_to() {
+    use crate::search::BOUND_FILLS;
+    let engine = FuzzyAhoCorasickBuilder::new()
+        .build([Pattern::from("abcdefgh").fuzzy(FuzzyLimits::new().swaps(1))]);
+    BOUND_FILLS.with(|fills| fills.set(0));
+    let text = "abdcefgh";
+    let found = engine
+        .search(text, &SearchOptions::new().threshold(0.5))
+        .unwrap();
+    assert!(
+        BOUND_FILLS.with(std::cell::Cell::get) > 0,
+        "the bound was not filled, so this test proved nothing"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|m| m.start == 0 && m.end == text.len() && m.swaps == 1),
+        "{found:?}"
+    );
+}
+
+/// A match by one edit of each kind, under limits that allow that kind alone: every node on the
+/// pattern's path is one a state gets to and completes the pattern from by that edit, wherever in
+/// the pattern it falls, and none is left out of the bound's table (`reachable` in `search.rs`).
+#[test]
+fn one_edit_of_each_kind_keeps_the_nodes_on_its_path() {
+    use crate::search::BOUND_FILLS;
+    let pattern = "abcdefgh";
+    let kinds: [(&str, FuzzyLimits, Vec<String>); 4] = [
+        (
+            "insertion",
+            FuzzyLimits::new().insertions(1),
+            (1..pattern.len())
+                .map(|at| format!("{}x{}", &pattern[..at], &pattern[at..]))
+                .collect(),
+        ),
+        (
+            "deletion",
+            FuzzyLimits::new().deletions(1),
+            (0..pattern.len())
+                .map(|at| format!("{}{}", &pattern[..at], &pattern[at + 1..]))
+                .collect(),
+        ),
+        (
+            "substitution",
+            FuzzyLimits::new().substitutions(1),
+            (0..pattern.len())
+                .map(|at| format!("{}x{}", &pattern[..at], &pattern[at + 1..]))
+                .collect(),
+        ),
+        (
+            "swap",
+            FuzzyLimits::new().swaps(1),
+            (0..pattern.len() - 1)
+                .map(|at| {
+                    let mut swapped = pattern.as_bytes().to_vec();
+                    swapped.swap(at, at + 1);
+                    String::from_utf8(swapped).unwrap()
+                })
+                .collect(),
+        ),
+    ];
+    for (kind, limits, texts) in kinds {
+        let engine = FuzzyAhoCorasickBuilder::new().build([Pattern::from(pattern).fuzzy(limits)]);
+        for text in texts {
+            // Among other words, so that the match is neither at the text's start nor its end.
+            let text = format!("zz {text} zz");
+            BOUND_FILLS.with(|fills| fills.set(0));
+            let found = engine
+                .search(&text, &SearchOptions::new().threshold(0.5))
+                .unwrap();
+            assert!(
+                BOUND_FILLS.with(std::cell::Cell::get) > 0,
+                "{kind}: the bound was not filled for {text:?}, so this proved nothing"
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.start == 3 && m.end == text.len() - 3 && m.edits == 1),
+                "{kind}: {text:?} gave {found:?}"
+            );
+        }
+    }
+}

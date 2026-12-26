@@ -577,9 +577,10 @@ impl FuzzyLimits {
         self
     }
 
-    /// Cap the **total** number of edits, of any mix of types. When set, per-type caps are left
-    /// unbounded (bounded only by this total); when *unset*, only the per-type caps apply and every
-    /// unset type defaults to `0`.
+    /// Cap the **total** number of edits, of any mix of types. When set, a per-type cap left unset
+    /// is bounded only by this total, and one that is set holds beside it
+    /// (`edits(3).substitutions(1)`: three edits, at most one of them a substitution); when
+    /// *unset*, only the per-type caps apply and every unset type defaults to `0`.
     #[must_use]
     pub fn edits(mut self, num: NumEdits) -> Self {
         self.edits = Some(num);
@@ -590,17 +591,34 @@ impl FuzzyLimits {
     /// `finalize` sets up.
     ///
     /// An unset per-type cap means `0` when there is no total budget, and is bounded by that budget
-    /// when there is one. An unset *total* means there is no total constraint at all, which becomes
-    /// [`NumEdits::MAX`] rather than `0` — a pattern limited only to, say, two deletions is not
-    /// limited to zero edits overall.
+    /// when there is one; a cap that is set holds beside the total, so it is the lesser of the
+    /// two. An unset *total* means there is no total constraint at all — a pattern limited only
+    /// to, say, two deletions is not limited to zero edits overall — and either way the total is
+    /// no more than the kinds come to together.
+    ///
+    /// These are what a search is gated on, so each is as low as the limits make it: a state
+    /// that has made more edits of a kind than a pattern's cap is reported for no match of it,
+    /// whatever the total leaves.
     pub(crate) fn effective_bounds(&self) -> NodeLimits {
-        let bound = |cap: Option<NumEdits>| self.edits.or(cap).unwrap_or(0);
+        let total = self.edits.unwrap_or(NumEdits::MAX);
+        let unset = self.edits.unwrap_or(0);
+        let bound = |cap: Option<NumEdits>| cap.map_or(unset, |cap| cap.min(total));
+        let (insertions, deletions, substitutions, swaps) = (
+            bound(self.insertions),
+            bound(self.deletions),
+            bound(self.substitutions),
+            bound(self.swaps),
+        );
+        let of_kinds = u32::from(insertions)
+            + u32::from(deletions)
+            + u32::from(substitutions)
+            + u32::from(swaps);
         NodeLimits {
-            edits: self.edits.unwrap_or(NumEdits::MAX),
-            insertions: bound(self.insertions),
-            deletions: bound(self.deletions),
-            substitutions: bound(self.substitutions),
-            swaps: bound(self.swaps),
+            edits: NumEdits::try_from(of_kinds).map_or(total, |of_kinds| of_kinds.min(total)),
+            insertions,
+            deletions,
+            substitutions,
+            swaps,
         }
     }
 }
@@ -941,6 +959,9 @@ pub(crate) struct FillPlan {
     pub(crate) nodes: Box<[FillNode]>,
     /// The distinct letters of the edges ([`Edge::first_char`]), indexed by [`FillNode::letter`].
     pub(crate) letters: Box<[char]>,
+    /// How many of the nodes are no deeper than each of the first depths: `within[2]` are the
+    /// root, its children and theirs.
+    pub(crate) within: [u32; FillPlan::DEPTHS],
 }
 
 #[derive(Clone, Copy)]
@@ -958,6 +979,9 @@ pub(crate) struct FillNode {
 }
 
 impl FillPlan {
+    /// The depths [`within`](Self::within) counts the nodes of.
+    pub(crate) const DEPTHS: usize = 8;
+
     /// `None` if the children of some node are not numbered consecutively after those of the
     /// node before it, which the builder's breadth-first numbering guarantees.
     pub(crate) fn new(
@@ -1013,9 +1037,19 @@ impl FillPlan {
             return None;
         }
         plan[nodes.len()].first_child = next_child;
+        let mut within = [0u32; Self::DEPTHS];
+        for node in nodes {
+            if let Some(at_depth) = within.get_mut(node.depth as usize) {
+                *at_depth += 1;
+            }
+        }
+        for depth in 1..Self::DEPTHS {
+            within[depth] += within[depth - 1];
+        }
         Some(Self {
             nodes: plan.into_boxed_slice(),
             letters: letters.into_boxed_slice(),
+            within,
         })
     }
 }

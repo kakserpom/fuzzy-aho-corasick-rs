@@ -319,6 +319,21 @@ struct CompletionBound {
 }
 
 impl FuzzyAhoCorasick {
+    /// The trie as the bound's table is filled from it, made at the first call; `None` if it is
+    /// not laid out for it (see [`FillPlan`](crate::structs::FillPlan)).
+    fn fill_plan(&self) -> Option<&crate::structs::FillPlan> {
+        self.fill_plan
+            .get_or_init(|| {
+                crate::structs::FillPlan::new(
+                    &self.nodes,
+                    &self.edges,
+                    &self.outputs,
+                    &self.patterns,
+                )
+            })
+            .as_ref()
+    }
+
     /// What a state at each node and position of the text can afford: the most, over the
     /// patterns completed from the node, of what the pattern tolerates at `similarity_threshold`
     /// less the least its remaining graphemes cost to match from that position on. A state that
@@ -336,8 +351,11 @@ impl FuzzyAhoCorasick {
     ///   children before it, what that grandchild affords two positions on, less a swap;
     /// * it inserts: what the node itself affords at the next position, less an insertion.
     ///
-    /// The edit limits are left out, so a state the bound keeps may still be one the limits stop;
-    /// and every cost is taken at least as low as the search takes it, which keeps this a bound:
+    /// The edit limits take no part in the recurrence, so a state the bound keeps may still be
+    /// one the limits stop. What they do tell is the nodes no state within them is at on its way
+    /// to a match ([`reachable`]): those rows are not worked out, and afford nothing.
+    ///
+    /// Every cost is taken at least as low as the search takes it, which keeps this a bound:
     /// a letter is a grapheme's `char` ([`grapheme_char`](crate::structs::grapheme_char)), and two
     /// graphemes of several `char`s ([`MULTI_CHAR`](crate::structs::MULTI_CHAR)), which the `char`
     /// does not tell apart, are taken to be the same.
@@ -357,21 +375,12 @@ impl FuzzyAhoCorasick {
         from: usize,
         span: usize,
         margin: usize,
+        profile: &LimitProfile,
     ) -> Option<CompletionBound> {
         let to = text_chars.len().min(from.saturating_add(span));
         let cut_short = to < text_chars.len();
         let text_chars = &text_chars[from..to];
-        let plan = self
-            .fill_plan
-            .get_or_init(|| {
-                crate::structs::FillPlan::new(
-                    &self.nodes,
-                    &self.edges,
-                    &self.outputs,
-                    &self.patterns,
-                )
-            })
-            .as_ref()?;
+        let plan = self.fill_plan()?;
         #[cfg(test)]
         BOUND_FILLS.with(|fills| fills.set(fills.get() + 1));
         let letters = &plan.letters;
@@ -406,66 +415,100 @@ impl FuzzyAhoCorasick {
             }
         }
         found_from.push(found.len() as u32);
-        let mut slack: Vec<f32> = vec![0.0; self.nodes.len() * columns];
-        // A child comes after its parent, so one pass from the last node settles every row
-        // before its parent reads it.
-        for i in (0..self.nodes.len()).rev() {
-            let node = plan.nodes[i];
-            let children = node.first_child as usize..plan.nodes[i + 1].first_child as usize;
-            let (head, below) = slack.split_at_mut((i + 1) * columns);
-            let row = &mut head[i * columns..];
-            // What the patterns that end here tolerate: their ceiling.
-            row.fill(node.own_len - node.own_over_weight * similarity_threshold);
-            for c in children {
-                let letter = plan.nodes[c].letter as usize;
-                let cost = &taken[letter * columns..(letter + 1) * columns];
-                let child = &below[(c - i - 1) * columns..(c - i) * columns];
-                for (((best, &here), &next), &cost) in
-                    row.iter_mut().zip(child).zip(&child[1..]).zip(cost)
-                {
-                    *best = best.max(here - deletion).max(next - cost);
-                }
-                row[len] = row[len].max(child[len] - if cut_short { 0.0 } else { deletion });
-                let grandchildren =
-                    plan.nodes[c].first_child as usize..plan.nodes[c + 1].first_child as usize;
-                if grandchildren.is_empty() {
-                    continue;
-                }
-                let next_is_child =
-                    &found[found_from[letter] as usize..found_from[letter + 1] as usize];
-                for j in next_is_child.iter().filter_map(|&at| at.checked_sub(1)) {
-                    let j = j as usize;
-                    for g in grandchildren.clone() {
-                        if letters[plan.nodes[g].letter as usize] == text_chars[j] {
-                            row[j] = row[j].max(below[(g - i - 1) * columns + j + 2] - swap);
+        // The nodes a state within the edit limits can be at, where that is told cheaply. A
+        // table stopped short of the text's end takes all of them: at its last position a node
+        // stands for what its children afford past it.
+        let reached = if cut_short {
+            None
+        } else {
+            reachable(plan, &found, &found_from, len, profile)
+        };
+        // At the others no state completes a match, and nothing is afforded.
+        let mut slack: Vec<f32> = vec![
+            if reached.is_some() {
+                f32::NEG_INFINITY
+            } else {
+                0.0
+            };
+            self.nodes.len() * columns
+        ];
+        // A node's row, from those of its children. (A macro, for a loop of its own over all
+        // the nodes and one over those reached: as a closure called from both, or one loop
+        // that takes its node from either, the fill of a whole table measured 3-6% slower.)
+        macro_rules! fill {
+            ($node:expr) => {{
+                let i: usize = $node;
+                let node = plan.nodes[i];
+                let children = node.first_child as usize..plan.nodes[i + 1].first_child as usize;
+                let (head, below) = slack.split_at_mut((i + 1) * columns);
+                let row = &mut head[i * columns..];
+                // What the patterns that end here tolerate: their ceiling.
+                row.fill(node.own_len - node.own_over_weight * similarity_threshold);
+                for c in children {
+                    let letter = plan.nodes[c].letter as usize;
+                    let cost = &taken[letter * columns..(letter + 1) * columns];
+                    let child = &below[(c - i - 1) * columns..(c - i) * columns];
+                    for (((best, &here), &next), &cost) in
+                        row.iter_mut().zip(child).zip(&child[1..]).zip(cost)
+                    {
+                        *best = best.max(here - deletion).max(next - cost);
+                    }
+                    row[len] = row[len].max(child[len] - if cut_short { 0.0 } else { deletion });
+                    let grandchildren =
+                        plan.nodes[c].first_child as usize..plan.nodes[c + 1].first_child as usize;
+                    if grandchildren.is_empty() {
+                        continue;
+                    }
+                    let next_is_child =
+                        &found[found_from[letter] as usize..found_from[letter + 1] as usize];
+                    for j in next_is_child.iter().filter_map(|&at| at.checked_sub(1)) {
+                        let j = j as usize;
+                        for g in grandchildren.clone() {
+                            if letters[plan.nodes[g].letter as usize] == text_chars[j] {
+                                row[j] = row[j].max(below[(g - i - 1) * columns + j + 2] - swap);
+                            }
                         }
                     }
                 }
+                // An insertion: what the node affords a position on, less one. Each position waits
+                // for the one after it, so they are taken four at a time: the wait is then for one
+                // subtraction and one maximum in four positions, not in each.
+                let mut after = row[len];
+                let mut fours = row[..len].rchunks_exact_mut(4);
+                for four in &mut fours {
+                    let [a, b, c, d] = *four else { unreachable!() };
+                    let after_d = d.max(after - insertion);
+                    let after_c = c.max(d - insertion).max(after - insertions[0]);
+                    let after_b = b
+                        .max(c - insertion)
+                        .max(d - insertions[0])
+                        .max(after - insertions[1]);
+                    let after_a = a
+                        .max(b - insertion)
+                        .max(c - insertions[0])
+                        .max(d - insertions[1])
+                        .max(after - insertions[2]);
+                    four.copy_from_slice(&[after_a, after_b, after_c, after_d]);
+                    after = after_a;
+                }
+                for best in fours.into_remainder().iter_mut().rev() {
+                    after = best.max(after - insertion);
+                    *best = after;
+                }
+            }};
+        }
+        // A child comes after its parent, so one pass from the last node settles every row
+        // before its parent reads it.
+        match &reached {
+            Some(reached) => {
+                for &i in reached.iter().rev() {
+                    fill!(i as usize);
+                }
             }
-            // An insertion: what the node affords a position on, less one. Each position waits
-            // for the one after it, so they are taken four at a time: the wait is then for one
-            // subtraction and one maximum in four positions, not in each.
-            let mut after = row[len];
-            let mut fours = row[..len].rchunks_exact_mut(4);
-            for four in &mut fours {
-                let [a, b, c, d] = *four else { unreachable!() };
-                let after_d = d.max(after - insertion);
-                let after_c = c.max(d - insertion).max(after - insertions[0]);
-                let after_b = b
-                    .max(c - insertion)
-                    .max(d - insertions[0])
-                    .max(after - insertions[1]);
-                let after_a = a
-                    .max(b - insertion)
-                    .max(c - insertions[0])
-                    .max(d - insertions[1])
-                    .max(after - insertions[2]);
-                four.copy_from_slice(&[after_a, after_b, after_c, after_d]);
-                after = after_a;
-            }
-            for best in fours.into_remainder().iter_mut().rev() {
-                after = best.max(after - insertion);
-                *best = after;
+            None => {
+                for i in (0..self.nodes.len()).rev() {
+                    fill!(i);
+                }
             }
         }
         Some(CompletionBound {
@@ -479,6 +522,271 @@ impl FuzzyAhoCorasick {
             },
         })
     }
+}
+
+/// The nodes of an automaton small enough that what [`reachable`] costs whatever it finds --
+/// its lists, a few hundred nanoseconds -- shows beside the table: it is then for an automaton a
+/// third of which, not half, is within reach by deletions alone.
+const REACH_SMALL_NODES: usize = 512;
+
+/// The most edits [`reachable`] follows a state for.
+const REACH_MOST_EDITS: usize = crate::structs::FillPlan::DEPTHS - 1;
+
+/// The nodes a state can be at having made no more edits than the patterns through the node
+/// allow, in the order of their numbers -- or `None` where that is not worked out: a text of more
+/// positions than a word has bits, or limits that allow more edits than
+/// [`REACH_MOST_EDITS`].
+///
+/// A state at any other node is on its way to no match: every pattern it could complete
+/// allows fewer edits than it has made. Most nodes of an automaton of long patterns are such
+/// for most texts, and each is a row of the table not to be filled.
+///
+/// Worked out a parent before its children, as the search goes, by the edits made alone: per
+/// node and number of edits, the positions of the text a state can be at there having made no
+/// more, one bit each. A state gets to a child by matching the text's grapheme where it is the
+/// child's, or by an edit: taking another for it, deleting it, having inserted a grapheme of the
+/// text, or two graphemes swapped. An edit the limits allow to no pattern is left out; how many
+/// of each kind a pattern allows is not counted, only how many in all, which keeps this on the
+/// side of taking a node that no state gets to.
+fn reachable(
+    plan: &crate::structs::FillPlan,
+    found: &[u32],
+    found_from: &[u32],
+    len: usize,
+    profile: &LimitProfile,
+) -> Option<Vec<u32>> {
+    let most = shallow(plan, profile)?;
+    // A word of positions per number of edits, a node: four where they will do, as they do
+    // for most limits, and are half as much to carry from a node to its children.
+    match (len, most) {
+        (0..64, 0..4) => reachable_in::<u64, 4>(plan, found, found_from, len, profile),
+        (0..64, 4..=REACH_MOST_EDITS) => {
+            reachable_in::<u64, { REACH_MOST_EDITS + 1 }>(plan, found, found_from, len, profile)
+        }
+        (64..128, 0..4) => reachable_in::<u128, 4>(plan, found, found_from, len, profile),
+        (64..128, 4..=REACH_MOST_EDITS) => {
+            reachable_in::<u128, { REACH_MOST_EDITS + 1 }>(plan, found, found_from, len, profile)
+        }
+        _ => None,
+    }
+}
+
+/// Whether [`reachable`] is worth its passes over an automaton under a profile's limits, and
+/// then the most edits a pattern may make.
+///
+/// A state gets to any node no deeper than the edits it may make, by deleting its way there.
+/// Where those are most of the automaton -- short patterns, loose limits -- there is little to
+/// leave out, and the passes cost more than the rows they save.
+fn shallow(plan: &crate::structs::FillPlan, profile: &LimitProfile) -> Option<usize> {
+    // The root's bounds are the most any pattern allows.
+    let most = edits_allowed(profile.gate_bounds(profile.get_node_limits(0)));
+    let nodes = plan.nodes.len() - 1;
+    let few = if nodes < REACH_SMALL_NODES {
+        nodes / 3
+    } else {
+        nodes / 2
+    };
+    (*plan.within.get(most)? as usize <= few).then_some(most)
+}
+
+/// The edits a pattern within `bounds` can make in all: its total, or what its kinds come to.
+fn edits_allowed(bounds: NodeLimits) -> usize {
+    usize::from(bounds.edits).min(
+        usize::from(bounds.insertions)
+            + usize::from(bounds.deletions)
+            + usize::from(bounds.substitutions)
+            + usize::from(bounds.swaps),
+    )
+}
+
+/// The positions of a text, a bit each: a word, or two for a text too long for one.
+trait Positions:
+    Copy
+    + PartialEq
+    + std::ops::BitAnd<Output = Self>
+    + std::ops::BitOr<Output = Self>
+    + std::ops::BitOrAssign
+    + std::ops::Shl<u32, Output = Self>
+    + std::ops::Shr<u32, Output = Self>
+{
+    const NONE: Self;
+    /// The positions `0..=last`.
+    fn up_to(last: usize) -> Self;
+    fn only(position: u32) -> Self;
+}
+
+macro_rules! positions {
+    ($word:ty) => {
+        impl Positions for $word {
+            const NONE: Self = 0;
+            fn up_to(last: usize) -> Self {
+                <$word>::MAX >> (<$word>::BITS as usize - 1 - last)
+            }
+            fn only(position: u32) -> Self {
+                1 << position
+            }
+        }
+    };
+}
+positions!(u64);
+positions!(u128);
+
+/// A node [`reachable`] has a state get to: where its parent and those of its children that are
+/// reached too stand in the list of them, and per number of edits the positions of the text a
+/// state can be at there having made no more.
+#[derive(Clone, Copy)]
+struct Reached<P, const WORDS: usize> {
+    node: u32,
+    parent: u32,
+    children: (u32, u32),
+    at: [P; WORDS],
+}
+
+/// [`reachable`], for a text of fewer positions than `P` has bits and limits of fewer edits than
+/// `WORDS`.
+fn reachable_in<P: Positions, const WORDS: usize>(
+    plan: &crate::structs::FillPlan,
+    found: &[u32],
+    found_from: &[u32],
+    len: usize,
+    profile: &LimitProfile,
+) -> Option<Vec<u32>> {
+    let everywhere = profile.gate_bounds(None);
+    let bounds_at = |i: usize| *profile.node_limits.get(i).unwrap_or(&everywhere);
+    let edits_at = |i: usize| edits_allowed(bounds_at(i));
+    // The root's bounds are the most any pattern allows.
+    let any = bounds_at(0);
+    let most = edits_at(0);
+    if most >= WORDS {
+        return None;
+    }
+    // A bit per position of the text, its length included.
+    let all = P::up_to(len);
+    // Where the text has each letter.
+    let has: Vec<P> = found_from
+        .windows(2)
+        .map(|at| {
+            found[at[0] as usize..at[1] as usize]
+                .iter()
+                .fold(P::NONE, |has, &j| has | P::only(j))
+        })
+        .collect();
+    // The root is where a state starts, at any position.
+    let mut reached: Vec<Reached<P, WORDS>> = Vec::with_capacity(64);
+    reached.push(Reached {
+        node: 0,
+        parent: 0,
+        children: (0, 0),
+        at: [all; WORDS],
+    });
+    let letter_of = |node: usize| plan.nodes[node].letter as usize;
+    let mut next = 0;
+    while next < reached.len() {
+        let Reached {
+            node, parent, at, ..
+        } = reached[next];
+        let above = reached[parent as usize].at;
+        let node = node as usize;
+        let own_next = has.get(letter_of(node)).copied().unwrap_or(P::NONE) >> 1;
+        let first = reached.len() as u32;
+        for child in plan.nodes[node].first_child..plan.nodes[node + 1].first_child {
+            let has_child = has[letter_of(child as usize)];
+            let limit = edits_at(child as usize).min(most);
+            let mut to = [P::NONE; WORDS];
+            to[0] = (at[0] & has_child) << 1 & all;
+            for edits in 1..=limit {
+                let mut positions = (at[edits] & has_child) << 1;
+                if any.substitutions > 0 {
+                    positions |= at[edits - 1] << 1;
+                }
+                if any.deletions > 0 {
+                    positions |= at[edits - 1];
+                }
+                if any.swaps > 0 && node != 0 {
+                    positions |= (above[edits - 1] & has_child & own_next) << 2;
+                }
+                if any.insertions > 0 {
+                    positions |= to[edits - 1] << 1;
+                }
+                to[edits] = positions & all;
+            }
+            // A swap goes over a child to its own children, and can where no state gets to
+            // the child itself: it is listed then, with no positions, for what is below it.
+            let swapped_over = any.swaps > 0
+                && limit > 0
+                && at[limit - 1] & has_child >> 1 != P::NONE
+                && plan.nodes[child as usize].first_child
+                    != plan.nodes[child as usize + 1].first_child;
+            if to[limit] != P::NONE || swapped_over {
+                reached.push(Reached {
+                    node: child,
+                    parent: next as u32,
+                    children: (0, 0),
+                    at: to,
+                });
+            }
+        }
+        reached[next].children = (first, reached.len() as u32);
+        next += 1;
+    }
+    // The same backwards, a child before its parent: per node reached and number of edits, the
+    // positions a state there can complete a pattern from by making no more. A pattern that
+    // ends at the node is complete; the rest is the steps above, each taken from its end.
+    // A state is of use where it can get to and complete a pattern from within the edits the
+    // node's patterns allow in all, and a node where there is such a position.
+    let mut from: Vec<[P; WORDS]> = vec![[P::NONE; WORDS]; reached.len()];
+    let mut of_use: Vec<u32> = Vec::with_capacity(reached.len());
+    for this in (0..reached.len()).rev() {
+        let Reached {
+            node, children, at, ..
+        } = reached[this];
+        let node = node as usize;
+        let limit = edits_at(node).min(most);
+        let mut own = [P::NONE; WORDS];
+        if plan.nodes[node].own_len == f32::NEG_INFINITY {
+            for child in children.0..children.1 {
+                let child = child as usize;
+                let below = from[child];
+                let letter = has[letter_of(reached[child].node as usize)];
+                own[0] |= below[0] >> 1 & letter;
+                for edits in 1..=limit {
+                    let mut positions = below[edits] >> 1 & letter;
+                    if any.substitutions > 0 {
+                        positions |= below[edits - 1] >> 1;
+                    }
+                    if any.deletions > 0 {
+                        positions |= below[edits - 1];
+                    }
+                    own[edits] |= positions;
+                }
+                if any.swaps > 0 {
+                    let grandchildren = reached[child].children;
+                    for grandchild in grandchildren.0..grandchildren.1 {
+                        let grandchild = grandchild as usize;
+                        let swapped =
+                            has[letter_of(reached[grandchild].node as usize)] & letter >> 1;
+                        for edits in 1..=limit {
+                            own[edits] |= from[grandchild][edits - 1] >> 2 & swapped;
+                        }
+                    }
+                }
+            }
+            if any.insertions > 0 {
+                for edits in 1..=limit {
+                    own[edits] |= own[edits - 1] >> 1;
+                }
+            }
+        } else {
+            // A pattern ends here: complete, wherever in the text.
+            own = [all; WORDS];
+        }
+        from[this] = own;
+        if (0..=limit).any(|edits| at[edits] & own[limit - edits] != P::NONE) {
+            of_use.push(node as u32);
+        }
+    }
+    of_use.reverse();
+    Some(of_use)
 }
 
 /// Similarity of a substituted pair, with the exact-match case short-circuited before the table
@@ -1561,7 +1869,8 @@ impl FuzzyAhoCorasick {
 
         // The completion bound (see `completion_bound`): `slack[node * columns + j]` is the most
         // a state at the node, with the text consumed up to `j`, can have spent and still
-        // complete a match -- exactly so but for the edit limits, which it leaves out.
+        // complete a match -- exactly so but for the edit limits, which it takes no more of
+        // than the nodes they put out of reach.
         //
         // The table costs a pass over the whole automaton per position of the text, so it is for
         // the searches it pays for: those that may make two edits or more and whose longest
@@ -1630,13 +1939,24 @@ impl FuzzyAhoCorasick {
                     $from,
                     bound_span,
                     bound_margin,
+                    profile,
                 )
             };
         }
         let mut bound_pending = can_bound
             && (text_chars.len() <= bound_span || bound_span / 2 >= bound_margin)
             && (worth || bound_cells <= BOUND_SMALL_CELLS);
-        if bound_pending && trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len() {
+        // Whether the rows no state can be at are left out of the table (`reachable`): it is
+        // then a small part of the automaton's, filled in a small part of the time, and is
+        // not waited with. (Only where the table is `worth` filling at all: under limits it
+        // drops little under, a large automaton's passes still cost several searches --
+        // strict limits on 20,000 patterns measured 3x slower with it, on 300 2x faster.)
+        let few_rows = bound_pending
+            && self
+                .fill_plan()
+                .is_some_and(|plan| shallow(plan, profile).is_some());
+        if bound_pending && (few_rows || trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len())
+        {
             bound = fill_bound!(0);
             bound_pending = false;
         }

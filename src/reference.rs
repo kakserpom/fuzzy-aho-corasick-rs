@@ -40,11 +40,15 @@ impl RefLimits {
     /// The per-type bounds these limits impose, reading them the way the engine does.
     ///
     /// These are *post-`finalize`* values, so the rule is `finalize`'s: an unset per-type cap means
-    /// `0` when there is no total budget, and is bounded by that budget when there is one. The total
-    /// is additionally enforced as a constraint on the sum, which is what makes a limit set carrying
-    /// only `edits` bound every type.
+    /// `0` when there is no total budget, and is bounded by that budget when there is one; a cap
+    /// that is set holds beside the total. The total is additionally enforced as a constraint on
+    /// the sum, which is what makes a limit set carrying only `edits` bound every type.
     fn bounds(&self) -> [u8; 4] {
-        let bound = |cap: Option<u8>| self.max_edits.or(cap).unwrap_or(0);
+        let bound = |cap: Option<u8>| match (self.max_edits, cap) {
+            // Both hold: a cap on a type is not lifted by a total that is larger.
+            (Some(total), Some(cap)) => cap.min(total),
+            (total, cap) => total.or(cap).unwrap_or(0),
+        };
         [
             bound(self.max_insertions),
             bound(self.max_deletions),
