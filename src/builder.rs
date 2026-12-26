@@ -391,24 +391,46 @@ impl FuzzyAhoCorasickBuilder {
         // edit budgets are folded along once the trie is complete, and the node it ends at.
         let mut paths: Vec<Vec<u32>> = Vec::with_capacity(patterns.len());
         let mut split: Vec<&str> = Vec::new();
+        // The graphemes met, as the patterns spell them, so that one is folded -- which may
+        // allocate -- the first time only: by its byte if it is one, in a map if not.
+        let mut met_byte = [u32::MAX; 128];
+        let mut met: FxHashMap<&str, u32> = FxHashMap::default();
         for pattern in &patterns {
+            let text = pattern.pattern.as_str();
             split.clear();
-            split.extend(UnicodeSegmentation::graphemes(
-                pattern.pattern.as_str(),
-                true,
-            ));
+            if text.is_ascii() && !text.contains('\r') {
+                // Each byte is a grapheme: only `\r\n` is a cluster within ASCII.
+                split.extend((0..text.len()).map(|at| &text[at..=at]));
+            } else {
+                split.extend(UnicodeSegmentation::graphemes(text, true));
+            }
             let len = split.len();
             let mut path = Vec::with_capacity(len);
             let mut current = 0u32;
             for (j, &grapheme) in split.iter().enumerate() {
-                let folded = folding.fold(grapheme);
-                let g = if let Some(&g) = interned.get(folded.as_ref()) {
+                let known = match *grapheme.as_bytes() {
+                    [byte] => met_byte[byte as usize],
+                    _ => met.get(grapheme).copied().unwrap_or(u32::MAX),
+                };
+                let g = if known == u32::MAX {
+                    let folded = folding.fold(grapheme);
+                    let g = if let Some(&g) = interned.get(folded.as_ref()) {
+                        g
+                    } else {
+                        let g = graphemes.len() as u32;
+                        graphemes.push(folded.clone().into_owned());
+                        interned.insert(folded.into_owned(), g);
+                        g
+                    };
+                    match *grapheme.as_bytes() {
+                        [byte] => met_byte[byte as usize] = g,
+                        _ => {
+                            met.insert(grapheme, g);
+                        }
+                    }
                     g
                 } else {
-                    let g = graphemes.len() as u32;
-                    graphemes.push(folded.clone().into_owned());
-                    interned.insert(folded.into_owned(), g);
-                    g
+                    known
                 };
                 current = *child_of.entry(key(current, g)).or_insert_with(|| {
                     parent.push(current);
