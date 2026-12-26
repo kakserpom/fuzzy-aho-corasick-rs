@@ -74,8 +74,9 @@ Several mechanisms keep the exponential-looking exploration in check:
 - **Compact automaton.** Each `Edge` is 8 bytes — the grapheme as a `char` (a reserved one for a
   grapheme of several) plus a target node index whose spare high bit doubles as the
   single-ASCII-byte marker (a separate `u8` would cost 4 bytes of padding under `char`'s alignment)
-  — and each `Node` is 96 bytes, so large automata (tens of millions of nodes) stay in the hundreds
-  of MB rather than gigabytes.
+  — and each `Node` is 64 bytes, one cache line, its edges and the patterns that end at it being
+  stretches of two arrays the whole automaton shares; so large automata (tens of millions of nodes)
+  stay in the hundreds of MB rather than gigabytes.
 - **[Beam / auto-beam](../performance/bounding.md).** Optional caps bound the frontier for
   pathological inputs.
 

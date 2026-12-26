@@ -27,6 +27,13 @@ Search results are unchanged.
   letters bound's table and now do not.
 - **Building folds each distinct grapheme once**, not each occurrence, and splits an ASCII
   pattern by bytes.
+- **A node is one cache line: 64 bytes, down from 96.** Its edges and the patterns that end at
+  it were a heap block each; they are now stretches of two arrays the automaton shares, which
+  spares a build two allocations a node (and the drop two frees), and puts the edges of
+  neighbouring nodes side by side. The prefix weight a node carried, which the builder worked out
+  and no search read, is gone. Building is 1.1-1.25x faster for it and `SharedSearch` 1.07x; a
+  search of an automaton already built is within 1.5% either way, but for a budget of one edit,
+  which is 3% slower: reaching a node's edges takes an addition it did not.
 
   On the name-screening workload of 0.8.4 (Russian names, Cyrillic and transliterated,
   per-pattern limits of three edits and more at threshold 0.6), against 0.8.4: `SharedSearch`

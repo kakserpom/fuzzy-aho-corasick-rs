@@ -328,32 +328,113 @@ impl Transitions {
     }
 }
 
+/// A stretch of one of the automaton's two arrays: a node's edges in
+/// [`FuzzyAhoCorasick::edges`], or the patterns that end at it in [`FuzzyAhoCorasick::outputs`].
+///
+/// Each node owned its edges and its patterns once, a heap block for each: two allocations a
+/// node to build an automaton and two to drop it, which was a fifth of building one, and the
+/// edges of neighbouring nodes nowhere near each other.
+///
+/// # Invariant
+///
+/// A `Span` other than the empty one is made by [`Span::new`] alone, which the builder calls for
+/// one of the two arrays of the automaton it is building and which checks that the stretch lies
+/// within it; the arrays are never changed afterwards. [`Span::of`] relies on that to read the
+/// stretch unchecked, so it must only be given the array of the automaton the span was made
+/// for. The element type keeps the two arrays apart; a debug build checks the bounds again.
+pub(crate) struct Span<T> {
+    at: u32,
+    len: u32,
+    of: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Span<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Span<T> {}
+
+impl<T> Default for Span<T> {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            len: 0,
+            of: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for Span<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..{}", self.at, self.at + self.len)
+    }
+}
+
+impl<T> Span<T> {
+    /// The stretch `at..at + len` of `all`.
+    ///
+    /// # Panics
+    /// If it is not within the array, or the array is too long for the `u32`s it is kept in.
+    pub(crate) fn new(at: usize, len: usize, all: &[T]) -> Self {
+        assert!(at + len <= all.len() && u32::try_from(all.len()).is_ok());
+        Self {
+            at: at as u32,
+            len: len as u32,
+            of: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        self.len as usize
+    }
+
+    /// The stretch of `all`, which must be the array this was made a stretch of (see the type's
+    /// invariant).
+    #[inline]
+    pub(crate) fn of(self, all: &[T]) -> &[T] {
+        let (at, len) = (self.at as usize, self.len as usize);
+        debug_assert!(at + len <= all.len());
+        // SAFETY: by the type's invariant the stretch lies within `all`. Unchecked because the
+        // check is not free here: every edge loop of the search begins with this, and the bounds
+        // test (or a checked `get`) measured 3-10% of a search.
+        unsafe { all.get_unchecked(at..at + len) }
+    }
+}
+
 #[derive(Clone, Debug)]
-// Field order is load-bearing, hence `repr(C)`: the five fields read on *every* expanded state --
-// the edge list, the edge bitmap, the output list and the two pruning floats -- occupy the first 64
-// bytes and so sit together. Left to its own reordering, adding `dense` shuffled them and cost
+// Field order is load-bearing, hence `repr(C)`: the fields read on *every* expanded state -- the
+// edges, the patterns that end here, the edge bitmap, the pruning floats and the depth -- come
+// first and so sit together. Left to its own reordering, adding `dense` shuffled them and cost
 // 3.6% on a 4-pattern corpus (15 paired rounds, 0/15 in favour) at an unchanged struct size:
-// which fields are neighbours matters more here than the total size. `dense` sits just past that
+// which fields are neighbours matters more here than the total size. `dense` sits past that
 // group because it is only read on a *hit*, after the bitmap has already rejected the misses that
 // dominate a narrow automaton.
 //
-// The cold tail is 32 bytes (`dense`, `weight`, `fail`, `transitions`), for 96 in all; a wide
-// automaton is mostly nodes, so their size is its memory.
-//
-// If a field joins the hot group, check the arithmetic still fits 64 bytes: a `Box<[T]>` is 16 and a
-// `Vec<T>` is 24, which is why `edges` is boxed and `output` is not (it is pushed during trie
-// construction, so boxing it would need the builder to stage outputs in a side vector).
-#[repr(C)]
+// 64 bytes in all, and aligned to them, so that a node is one cache line and reading one never
+// takes two; a wide automaton is mostly nodes, so their size is its memory too. (A debug build's
+// nodes carry two more fields, and are two lines.)
+#[repr(C, align(64))]
 pub(crate) struct Node {
-    /// Same edges as `transitions`, in a flat layout for hot-path iteration. Derived from
-    /// `transitions` in a final build pass; must be kept consistent with it.
+    /// The node's edges, a stretch of [`FuzzyAhoCorasick::edges`]: flat, for the hot path to
+    /// iterate. The nodes are numbered breadth first, so they are the edges to consecutive nodes.
+    pub(crate) edges: Span<Edge>,
+
+    /// All patterns that end *at* this state — the patterns whose own graphemes are exactly the
+    /// path from the root to here — as a stretch of [`FuzzyAhoCorasick::outputs`].
     ///
-    /// A boxed slice rather than a `Vec`: nothing mutates it after the final pass, and the 8 bytes
-    /// it saves are what pay for [`Node::dense`]. `Node`'s size is a multiple of 16 because of the
-    /// `u128` `edge_bits` alignment, and every field that does not fit in the budget costs the
-    /// whole search measurable cache density -- adding `dense` to a `Vec`-based `Node` cost 16
-    /// bytes and gave back 5% on narrow pattern sets, where no table is built at all.
-    pub(crate) edges: Box<[Edge]>,
+    /// Deliberately excludes the patterns a node inherits along its [`Node::fail`] chain. Those are
+    /// a suffix of what the walk consumed rather than an ending of it, so a search must not report
+    /// them at the consuming walk's span; the exact scan reaches them by walking the failure chain
+    /// itself, and the fuzzy search reaches them from the pattern's own start position.
+    pub(crate) output: Span<u32>,
 
     /// Bitmap of this node's single-byte (ASCII) edge chars: bit `i` set iff `edges` contains an
     /// edge with `first_char == i` and `is_single_byte()`. Derived from `edges` in the same pass.
@@ -366,15 +447,6 @@ pub(crate) struct Node {
     /// their plain linear scan, since the node they probe is already in cache and its edge list
     /// is usually short — there a bitmap probe measured slower than simply scanning.
     pub(crate) edge_bits: u128,
-
-    /// All patterns that end *at* this state — the patterns whose own graphemes are exactly the
-    /// path from the root to here.
-    ///
-    /// Deliberately excludes the patterns a node inherits along its [`Node::fail`] chain. Those are
-    /// a suffix of what the walk consumed rather than an ending of it, so a search must not report
-    /// them at the consuming walk's span; the exact scan reaches them by walking the failure chain
-    /// itself, and the fuzzy search reaches them from the pattern's own start position.
-    pub(crate) output: Vec<u32>,
 
     /// Two precomputed coefficients of this node's pruning ceiling. A state at this node can only
     /// complete a pattern still reachable from here (its own `output` plus its transition subtree);
@@ -406,9 +478,6 @@ pub(crate) struct Node {
     /// unchanged. `Option` costs 8 bytes here and touches 27 nodes; reordering would have cost
     /// nothing and changed results for anyone using a beam.
     pub(crate) dense: Option<Box<[u32; 128]>>,
-
-    /// Pre‑computed prefix weight (see [`FuzzyAhoCorasickBuilder::pmf`]).
-    pub(crate) weight: f32,
 
     /// Failure link (classic AC fallback state).
     pub(crate) fail: u32,
@@ -645,15 +714,14 @@ impl Node {
     ) -> Node {
         Self {
             transitions: Transitions::default(),
-            edges: Box::default(),
+            edges: Span::default(),
             edge_bits: 0,
             dense: None,
             fail: 0,
             depth: 0,
-            output: Vec::new(),
+            output: Span::default(),
             prune_len: 0.0,
             prune_len_over_weight: 0.0,
-            weight: 0.0,
             #[cfg(debug_assertions)]
             parent,
             #[cfg(debug_assertions)]
@@ -669,11 +737,12 @@ impl Node {
     /// hottest lookup on the search path) for the overwhelmingly common ASCII case. Multi-byte
     /// graphemes fall back to the `HashMap`.
     #[inline]
-    pub(crate) fn find_transition(&self, grapheme: &str) -> Option<u32> {
+    pub(crate) fn find_transition(&self, all: &[Edge], grapheme: &str) -> Option<u32> {
+        let edges = self.edges.of(all);
         let bytes = grapheme.as_bytes();
         if bytes.len() == 1 {
             let ch = bytes[0] as char;
-            for edge in &self.edges {
+            for edge in edges {
                 if edge.first_char == ch && edge.is_single_byte() {
                     return Some(edge.next());
                 }
@@ -683,8 +752,7 @@ impl Node {
         match told_by_char(grapheme) {
             // Not ASCII, so an edge of this `char` is of this grapheme: one of several `char`s
             // has `MULTI_CHAR`, the empty one `\0`.
-            Some(ch) => self
-                .edges
+            Some(ch) => edges
                 .iter()
                 .find(|edge| edge.first_char == ch)
                 .map(|edge| edge.next()),
@@ -715,21 +783,21 @@ impl Node {
     /// single `char` ([`FuzzyAhoCorasick::single_char_edges`]): an ASCII edge is then a single byte,
     /// so the bitmap answers ASCII exactly, and any other is told by its `char`.
     #[inline]
-    pub(crate) fn has_edge_char(&self, ch: char) -> bool {
+    pub(crate) fn has_edge_char(&self, all: &[Edge], ch: char) -> bool {
         if (ch as u32) < 128 {
             return (self.edge_bits >> ch as u32) & 1 != 0;
         }
-        self.edges.iter().any(|edge| edge.first_char == ch)
+        self.edges.of(all).iter().any(|edge| edge.first_char == ch)
     }
 
     #[inline]
-    pub(crate) fn has_matching_edge_grapheme(&self, g: &str) -> bool {
+    pub(crate) fn has_matching_edge_grapheme(&self, all: &[Edge], g: &str) -> bool {
         let bytes = g.as_bytes();
         if bytes.len() == 1 {
             return (self.edge_bits >> bytes[0]) & 1 != 0;
         }
         match told_by_char(g) {
-            Some(ch) => self.edges.iter().any(|edge| edge.first_char == ch),
+            Some(ch) => self.edges.of(all).iter().any(|edge| edge.first_char == ch),
             None => self.transitions.contains_key(g),
         }
     }
@@ -767,7 +835,7 @@ impl Node {
     /// `as_bytes()`, and byte-length check. Correct only for single-byte graphemes
     /// (guaranteed by the caller via `GraphemeStorage::gs_find_transition`).
     #[inline]
-    pub(crate) fn find_transition_char(&self, ch: char) -> Option<u32> {
+    pub(crate) fn find_transition_char(&self, all: &[Edge], ch: char) -> Option<u32> {
         // Order matters, and it was measured. The bitmap rejects misses in O(1) for every node, so
         // running it first means a node with no table never has its `dense` field read at all —
         // which matters because on a narrow automaton that lookup is the common case (a degree-1
@@ -790,7 +858,7 @@ impl Node {
                 return Some(next);
             }
         }
-        for edge in &self.edges {
+        for edge in self.edges.of(all) {
             if edge.first_char == ch && edge.is_single_byte() {
                 return Some(edge.next());
             }
@@ -802,11 +870,11 @@ impl Node {
     /// of the automaton is a single `char` ([`FuzzyAhoCorasick::single_char_edges`]) and `ch` is
     /// the whole text grapheme: an edge is then identified by its first `char`.
     #[inline]
-    pub(crate) fn find_transition_char_no_mappings(&self, ch: char) -> Option<u32> {
+    pub(crate) fn find_transition_char_no_mappings(&self, all: &[Edge], ch: char) -> Option<u32> {
         if self.has_no_edge_for(ch) {
             return None;
         }
-        for edge in &self.edges {
+        for edge in self.edges.of(all) {
             if edge.first_char == ch {
                 return Some(edge.next());
             }
@@ -892,7 +960,12 @@ pub(crate) struct FillNode {
 impl FillPlan {
     /// `None` if the children of some node are not numbered consecutively after those of the
     /// node before it, which the builder's breadth-first numbering guarantees.
-    pub(crate) fn new(nodes: &[Node], patterns: &[Pattern]) -> Option<Self> {
+    pub(crate) fn new(
+        nodes: &[Node],
+        edges: &[Edge],
+        outputs: &[u32],
+        patterns: &[Pattern],
+    ) -> Option<Self> {
         let mut letter_of: FxHashMap<char, u32> = FxHashMap::default();
         let mut letters: Vec<char> = Vec::new();
         let mut plan: Vec<FillNode> = vec![
@@ -907,7 +980,7 @@ impl FillPlan {
         let mut next_child = 1u32;
         for (i, node) in nodes.iter().enumerate() {
             plan[i].first_child = next_child;
-            for edge in &node.edges {
+            for edge in node.edges.of(edges) {
                 if edge.next() != next_child {
                     return None;
                 }
@@ -918,7 +991,7 @@ impl FillPlan {
                 plan[next_child as usize].letter = letter;
                 next_child += 1;
             }
-            for &p in &node.output {
+            for &p in node.output.of(outputs) {
                 let pattern = &patterns[p as usize];
                 let len = pattern.grapheme_len as f32;
                 let own = &mut plan[i];
@@ -952,6 +1025,10 @@ impl FillPlan {
 pub struct FuzzyAhoCorasick {
     /// Nodes
     pub(crate) nodes: Vec<Node>,
+    /// Every node's edges, a node's after those of the node before it ([`Node::edges`]).
+    pub(crate) edges: Box<[Edge]>,
+    /// The patterns that end at each node, likewise ([`Node::output`]).
+    pub(crate) outputs: Box<[u32]>,
     /// Patterns
     pub(crate) patterns: Vec<Pattern>,
     /// Similarity data (ASCII table + non-ASCII fallback map)
@@ -1387,13 +1464,14 @@ mod dense_tests {
 
             let mut tabled = 0usize;
             for (idx, node) in engine.nodes.iter().enumerate() {
-                let expect_table = node.edges.len() >= Node::DENSE_MIN_DEGREE
-                    && node.edges.iter().all(|e| e.is_single_byte());
+                let edges = node.edges.of(&engine.edges);
+                let expect_table = edges.len() >= Node::DENSE_MIN_DEGREE
+                    && edges.iter().all(|e| e.is_single_byte());
                 assert_eq!(
                     node.dense.is_some(),
                     expect_table,
                     "node {idx} has {} edges; table presence disagrees with the rule",
-                    node.edges.len()
+                    edges.len()
                 );
                 if node.dense.is_some() {
                     tabled += 1;
@@ -1402,13 +1480,12 @@ mod dense_tests {
                 for b in 0..128u8 {
                     let ch = b as char;
                     // What the scan alone would answer, computed independently of both paths.
-                    let via_scan = node
-                        .edges
+                    let via_scan = edges
                         .iter()
                         .find(|e| e.first_char == ch && e.is_single_byte())
                         .map(|e| e.next());
                     assert_eq!(
-                        node.find_transition_char(ch),
+                        node.find_transition_char(&engine.edges, ch),
                         via_scan,
                         "node {idx} disagrees for {ch:?}"
                     );

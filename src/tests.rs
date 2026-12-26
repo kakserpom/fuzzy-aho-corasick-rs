@@ -2447,8 +2447,63 @@ fn profile_matches_dedicated_automaton() {
 /// (A debug build's nodes carry extra fields.)
 #[test]
 #[cfg(not(debug_assertions))]
-fn node_is_96_bytes() {
-    assert_eq!(std::mem::size_of::<crate::structs::Node>(), 96);
+fn node_is_one_cache_line() {
+    assert_eq!(std::mem::size_of::<crate::structs::Node>(), 64);
+    assert_eq!(std::mem::align_of::<crate::structs::Node>(), 64);
+}
+
+/// Every node's edges and patterns are a stretch of the automaton's arrays, the edges those to
+/// its children in order and the patterns those that end at it -- what [`Span::of`] reads
+/// unchecked (see [`Span`](crate::structs::Span)).
+#[test]
+fn every_node_spans_its_own_edges_and_patterns() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize
+    };
+    for round in 0..200 {
+        let count = [0usize, 1, 2, 7, 40, 300][round % 6];
+        let patterns: Vec<String> = (0..count)
+            .map(|_| {
+                (0..next() % 7)
+                    .map(|_| ['a', 'b', 'c', 'я', 'é', '日'][next() % 6])
+                    .collect()
+            })
+            .collect();
+        let engine = FuzzyAhoCorasickBuilder::new()
+            .fuzzy(FuzzyLimits::new().edits(1))
+            .build(patterns.iter().map(String::as_str));
+        assert_eq!(engine.edges.len(), engine.nodes.len() - 1);
+        assert_eq!(engine.outputs.len(), patterns.len());
+        let (mut edges_seen, mut outputs_seen) = (0, 0);
+        for (i, node) in engine.nodes.iter().enumerate() {
+            let edges = node.edges.of(&engine.edges);
+            for edge in edges {
+                // Each node but the root has one edge into it, and they come in node order.
+                edges_seen += 1;
+                assert_eq!(edge.next() as usize, edges_seen, "round {round}, node {i}");
+            }
+            for &pattern in node.output.of(&engine.outputs) {
+                outputs_seen += 1;
+                // The pattern's own graphemes lead from the root to this node.
+                let mut at = 0u32;
+                for g in unicode_segmentation::UnicodeSegmentation::graphemes(
+                    patterns[pattern as usize].as_str(),
+                    true,
+                ) {
+                    at = engine.nodes[at as usize]
+                        .find_transition(&engine.edges, g)
+                        .expect("a pattern's path is in the trie");
+                }
+                assert_eq!(at as usize, i, "round {round}, pattern {pattern}");
+            }
+        }
+        assert_eq!(edges_seen, engine.edges.len());
+        assert_eq!(outputs_seen, patterns.len());
+    }
 }
 
 /// A pattern grapheme of several `char`s (`a` + a combining accent) is not the plain `a` it begins

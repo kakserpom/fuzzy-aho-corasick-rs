@@ -363,7 +363,14 @@ impl FuzzyAhoCorasick {
         let text_chars = &text_chars[from..to];
         let plan = self
             .fill_plan
-            .get_or_init(|| crate::structs::FillPlan::new(&self.nodes, &self.patterns))
+            .get_or_init(|| {
+                crate::structs::FillPlan::new(
+                    &self.nodes,
+                    &self.edges,
+                    &self.outputs,
+                    &self.patterns,
+                )
+            })
             .as_ref()?;
         #[cfg(test)]
         BOUND_FILLS.with(|fills| fills.set(fills.get() + 1));
@@ -1119,7 +1126,7 @@ impl FuzzyAhoCorasick {
                     state = node.fail;
                     continue;
                 }
-                if let Some(next) = graphemes.gs_find_transition(node, i, ch) {
+                if let Some(next) = graphemes.gs_find_transition(node, &self.edges, i, ch) {
                     state = next;
                     break;
                 }
@@ -1186,7 +1193,7 @@ impl FuzzyAhoCorasick {
         let mut reporter = state;
         while reporter != 0 {
             let node = &nodes[reporter as usize];
-            for &pattern_index in &node.output {
+            for &pattern_index in node.output.of(&self.outputs) {
                 let pattern = &self.patterns[pattern_index as usize];
                 // No edits are permitted on this path, so every match scores exactly its weight.
                 let similarity = pattern.weight;
@@ -1334,6 +1341,8 @@ impl FuzzyAhoCorasick {
         // closely enough to trip `clippy::similar_names`, and `trie` is what the automaton is
         // called everywhere else anyway.
         let trie = &self.nodes;
+        let all_edges = &*self.edges;
+        let all_outputs = &*self.outputs;
         let pen = &self.penalties;
         let similarity = self.similarity;
         // Whether an edge may be looked up by the first `char` of a text grapheme: only when that
@@ -1347,9 +1356,9 @@ impl FuzzyAhoCorasick {
             ($node:expr, $idx:expr) => {{
                 let idx: usize = $idx;
                 if char_edges {
-                    $node.find_transition_char_no_mappings(text_chars[idx])
+                    $node.find_transition_char_no_mappings(all_edges, text_chars[idx])
                 } else {
-                    graphemes.gs_find_transition($node, idx, text_chars[idx])
+                    graphemes.gs_find_transition($node, all_edges, idx, text_chars[idx])
                 }
             }};
         }
@@ -1357,9 +1366,9 @@ impl FuzzyAhoCorasick {
             ($node:expr, $idx:expr) => {{
                 let idx: usize = $idx;
                 if char_edges {
-                    $node.has_edge_char(text_chars[idx])
+                    $node.has_edge_char(all_edges, text_chars[idx])
                 } else {
-                    $node.has_matching_edge_grapheme(graphemes.gs_text(idx))
+                    $node.has_matching_edge_grapheme(all_edges, graphemes.gs_text(idx))
                 }
             }};
         }
@@ -1377,7 +1386,7 @@ impl FuzzyAhoCorasick {
                 let mut first = root.single_char_edge_bits();
                 let mut second = 0u128;
                 let mut child_output = false;
-                for edge in &root.edges {
+                for edge in root.edges.of(all_edges) {
                     let child = &trie[edge.next() as usize];
                     let child_bits = child.single_char_edge_bits();
                     second |= child_bits;
@@ -1464,7 +1473,7 @@ impl FuzzyAhoCorasick {
                 if !n.output.is_empty() {
                     rctx.report::<MAX_EDITS_FAST>(
                         best,
-                        &n.output,
+                        n.output.of(all_outputs),
                         start_byte,
                         matched_end,
                         penalties,
@@ -1804,7 +1813,8 @@ impl FuzzyAhoCorasick {
                         continue;
                     }
 
-                    let Node { output, edges, .. } = node_ref;
+                    let edges = node_ref.edges.of(all_edges);
+                    let output = node_ref.output.of(all_outputs);
 
                     // Remaining penalty budget for push-time guards. Computing this once saves
                     // an FP add per guard (substitution, swap, insertion, deletion).
@@ -2001,7 +2011,7 @@ impl FuzzyAhoCorasick {
                                         if !child.output.is_empty() {
                                             rctx.report::<MAX_EDITS_FAST>(
                                                 &mut best,
-                                                &child.output,
+                                                child.output.of(all_outputs),
                                                 start_byte,
                                                 j + 1,
                                                 child_pen,
@@ -2122,17 +2132,23 @@ impl FuzzyAhoCorasick {
                             };
                             if let Some(node2) = if char_edges {
                                 node_ref
-                                    .find_transition_char_no_mappings(next_ch)
+                                    .find_transition_char_no_mappings(all_edges, next_ch)
                                     .and_then(|x| {
                                         trie[x as usize]
-                                            .find_transition_char_no_mappings(current_ch)
+                                            .find_transition_char_no_mappings(all_edges, current_ch)
                                     })
                             } else {
                                 graphemes
-                                    .gs_find_transition(node_ref, (j + 1) as usize, next_ch)
+                                    .gs_find_transition(
+                                        node_ref,
+                                        all_edges,
+                                        (j + 1) as usize,
+                                        next_ch,
+                                    )
                                     .and_then(|x| {
                                         graphemes.gs_find_transition(
                                             &self.nodes[x as usize],
+                                            all_edges,
                                             j as usize,
                                             current_ch,
                                         )
@@ -2304,7 +2320,7 @@ impl FuzzyAhoCorasick {
                                     if !child.output.is_empty() {
                                         rctx.report::<MAX_EDITS_FAST>(
                                             &mut best,
-                                            &child.output,
+                                            child.output.of(all_outputs),
                                             start_byte,
                                             matched_end,
                                             child_pen,

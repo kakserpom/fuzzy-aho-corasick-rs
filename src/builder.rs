@@ -1,5 +1,7 @@
 use crate::grapheme::EdgeSkip;
-use crate::structs::{FxHashMap, LimitProfile, NodeLimits, PRUNE_MARGIN, PRUNE_SLACK, Similarity};
+use crate::structs::{
+    FxHashMap, LimitProfile, NodeLimits, PRUNE_MARGIN, PRUNE_SLACK, Similarity, Span,
+};
 use crate::{
     Edge, FuzzyAhoCorasick, FuzzyLimits, FuzzyPenalties, FuzzyReplacer, MappingTransition, Node,
     Pattern, ProfileId,
@@ -314,13 +316,6 @@ impl FuzzyAhoCorasickBuilder {
         self
     }
 
-    /// Prefix‑membership‑function – the deeper we are inside a pattern, the
-    /// lower the weight (ensures that complete matches rank higher than
-    /// partial prefix matches).
-    fn pmf(weight: f32, word_len: usize, prefix_len: usize) -> f32 {
-        weight * ((word_len - prefix_len + 1) as f32 / word_len as f32)
-    }
-
     /// Build a [`FuzzyReplacer`] from `(pattern, replacement)` pairs: each pattern is matched
     /// fuzzily (with this builder's configuration) and substituted with its paired replacement.
     /// A turnkey alternative to [`build`](Self::build) + [`FuzzyAhoCorasick::replace`].
@@ -386,7 +381,6 @@ impl FuzzyAhoCorasickBuilder {
         let key = |node: u32, grapheme: u32| u64::from(grapheme) << 32 | u64::from(node);
         let mut parent: Vec<u32> = vec![0];
         let mut edge_grapheme: Vec<u32> = vec![0];
-        let mut weight: Vec<f32> = vec![0.0];
         // Each pattern's path through the trie (the nodes below the root), which the per-profile
         // edit budgets are folded along once the trie is complete, and the node it ends at.
         let mut paths: Vec<Vec<u32>> = Vec::with_capacity(patterns.len());
@@ -404,10 +398,9 @@ impl FuzzyAhoCorasickBuilder {
             } else {
                 split.extend(UnicodeSegmentation::graphemes(text, true));
             }
-            let len = split.len();
-            let mut path = Vec::with_capacity(len);
+            let mut path = Vec::with_capacity(split.len());
             let mut current = 0u32;
-            for (j, &grapheme) in split.iter().enumerate() {
+            for &grapheme in &split {
                 let known = match *grapheme.as_bytes() {
                     [byte] => met_byte[byte as usize],
                     _ => met.get(grapheme).copied().unwrap_or(u32::MAX),
@@ -435,14 +428,10 @@ impl FuzzyAhoCorasickBuilder {
                 current = *child_of.entry(key(current, g)).or_insert_with(|| {
                     parent.push(current);
                     edge_grapheme.push(g);
-                    weight.push(0.0);
                     (parent.len() - 1) as u32
                 });
                 path.push(current);
-                let updated_weight = Self::pmf(pattern.weight, len, j + 1);
-                weight[current as usize] = weight[current as usize].max(updated_weight);
             }
-            weight[current as usize] = weight[current as usize].max(pattern.weight);
             paths.push(path);
         }
         let node_count = parent.len();
@@ -517,7 +506,6 @@ impl FuzzyAhoCorasickBuilder {
             .iter()
             .map(|&old| edge_grapheme[old as usize])
             .collect();
-        let weight: Vec<f32> = order.iter().map(|&old| weight[old as usize]).collect();
         #[cfg(debug_assertions)]
         let parent: Vec<u32> = order
             .iter()
@@ -557,15 +545,30 @@ impl FuzzyAhoCorasickBuilder {
             .collect();
         #[cfg(not(debug_assertions))]
         let mut nodes: Vec<Node> = (0..node_count).map(|_| Node::new()).collect();
-        for (node, &w) in nodes.iter_mut().zip(&weight) {
-            node.weight = w;
+        // The patterns that end at each node, in one array, a node's in the order they were
+        // given: counted, then put where the counts say.
+        let ends_at = |path: &Vec<u32>| path.last().map_or(0, |&n| n as usize);
+        let mut output_from = vec![0u32; node_count + 1];
+        for path in &paths {
+            output_from[ends_at(path) + 1] += 1;
         }
-        drop(weight);
+        for i in 0..node_count {
+            output_from[i + 1] += output_from[i];
+        }
+        let mut outputs = vec![0u32; paths.len()];
         for (i, path) in paths.iter().enumerate() {
-            nodes[path.last().map_or(0, |&n| n as usize)]
-                .output
-                .push(i as u32);
+            let slot = &mut output_from[ends_at(path)];
+            outputs[*slot as usize] = i as u32;
+            *slot += 1;
         }
+        let outputs: Box<[u32]> = outputs.into_boxed_slice();
+        // Each count has by now been moved on to where the node's patterns end.
+        let mut at = 0usize;
+        for (node, &end) in nodes.iter_mut().zip(&output_from) {
+            node.output = Span::new(at, end as usize - at, &outputs);
+            at = end as usize;
+        }
+        drop(output_from);
 
         // build failure links...
         // Whether any node ends with a pattern of its own after at least one failure step, i.e.
@@ -603,21 +606,9 @@ impl FuzzyAhoCorasickBuilder {
                     !nodes[fallback as usize].output.is_empty() || inherits[fallback as usize];
                 inherits[next] = inherits_here;
                 has_suffix_patterns |= inherits_here;
-
-                if nodes[next].weight < nodes[fallback as usize].weight {
-                    nodes[next].weight = nodes[fallback as usize].weight;
-                }
             }
         }
         drop(inherits);
-
-        // propagate weights up the fail chain (Horák)
-        for i in (1..nodes.len()).rev() {
-            let f = nodes[i].fail as usize;
-            if nodes[f].weight > nodes[i].weight {
-                nodes[i].weight = nodes[f].weight;
-            }
-        }
 
         // The engine-wide limits are exactly what the caller set. Nothing is derived from the
         // patterns here: the reason this once was, to stop a walk being blocked at a node no pattern
@@ -657,14 +648,19 @@ impl FuzzyAhoCorasickBuilder {
         // `char` does not tell apart: a grapheme of several `char`s, the `char` that stands for
         // one, and the empty grapheme (a lone mark folded away), whose `char` is `\0`'s. Any other
         // grapheme is looked up by its `char` among the edges (`Node::find_transition`).
+        //
+        // The edges are in one array, the edge into node `n` at `n - 1`: a node's children are
+        // consecutive, so its edges are a stretch of it.
+        let edges: Box<[Edge]> = (1..node_count)
+            .map(|child| {
+                let g = graphemes[edge_grapheme[child] as usize].as_str();
+                Edge::new(crate::structs::grapheme_char(g), child as u32, g.len() == 1)
+            })
+            .collect();
         for (i, node) in nodes.iter_mut().enumerate() {
-            node.edges = children_of(i)
-                .map(|child| {
-                    let g = graphemes[edge_grapheme[child] as usize].as_str();
-                    Edge::new(crate::structs::grapheme_char(g), child as u32, g.len() == 1)
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
+            let children = children_of(i);
+            node.edges = Span::new(children.start - 1, children.len(), &edges);
+            let node_edges = node.edges.of(&edges);
             for child in children_of(i) {
                 let g = &graphemes[edge_grapheme[child] as usize];
                 if crate::structs::told_by_char(g).is_none() {
@@ -675,7 +671,7 @@ impl FuzzyAhoCorasickBuilder {
             // Only single-byte graphemes can have a first `char` < 128, so the bitmap answers every
             // ASCII probe exactly.
             let mut bits = 0u128;
-            for edge in &node.edges {
+            for edge in node_edges {
                 if edge.is_single_byte() {
                     let idx = edge.first_char as u32;
                     if idx < 128 {
@@ -691,11 +687,11 @@ impl FuzzyAhoCorasickBuilder {
             // indirection. Restricted to nodes whose every edge is a single ASCII byte, because the
             // table is indexed by byte and cannot represent a multi-grapheme edge — those nodes
             // keep the scan.
-            if node.edges.len() >= Node::DENSE_MIN_DEGREE
-                && node.edges.iter().all(|e| e.is_single_byte())
+            if node_edges.len() >= Node::DENSE_MIN_DEGREE
+                && node_edges.iter().all(|e| e.is_single_byte())
             {
                 let mut table = Box::new([0u32; 128]);
-                for edge in &node.edges {
+                for edge in node_edges {
                     let idx = edge.first_char as usize;
                     debug_assert!(idx < 128, "single-byte edge has a non-ASCII first char");
                     table[idx] = edge.next();
@@ -711,7 +707,7 @@ impl FuzzyAhoCorasickBuilder {
         let mut reach_weight: Vec<f32> = vec![0.0; node_count];
         for i in (0..node_count).rev() {
             let (mut best_len, mut best_weight) = (0usize, 0.0f32);
-            for &p in &nodes[i].output {
+            for &p in nodes[i].output.of(&outputs) {
                 best_len = best_len.max(patterns[p as usize].grapheme_len);
                 best_weight = best_weight.max(patterns[p as usize].weight);
             }
@@ -796,22 +792,19 @@ impl FuzzyAhoCorasickBuilder {
             }
         }
 
-        for node in &mut nodes {
-            node.output.shrink_to_fit();
-        }
         let mut patterns = patterns;
         patterns.shrink_to_fit();
         let edge_skip = EdgeSkip::new(nodes[0].edge_bits);
         // Every edge told by its `char` alone (`told_by_char`). An edge's `char` is `MULTI_CHAR`
         // for a grapheme of several, and for that `char` itself, which would be taken for such a
         // grapheme of the text; and `\0` for the empty grapheme, which would be taken for a `\0`.
-        let single_char_edges = nodes.iter().all(|node| {
-            node.edges.iter().all(|edge| {
-                edge.first_char != crate::structs::MULTI_CHAR
-                    && (edge.first_char != '\0' || edge.is_single_byte())
-            })
+        let single_char_edges = edges.iter().all(|edge| {
+            edge.first_char != crate::structs::MULTI_CHAR
+                && (edge.first_char != '\0' || edge.is_single_byte())
         });
         FuzzyAhoCorasick {
+            edges,
+            outputs,
             single_char_edges,
             fill_plan: std::sync::OnceLock::new(),
             nodes,

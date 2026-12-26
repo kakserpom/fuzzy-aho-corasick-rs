@@ -1,6 +1,7 @@
 //! Grapheme-storage abstraction: lets the BFS hot loop be monomorphized over an
 //! allocation-free ASCII fast path and the full Unicode path.
 use crate::Node;
+use crate::structs::Edge;
 use std::borrow::Cow;
 
 /// Compile-time table of bytes `[0x00, 0x01, …, 0x7F]` so that we can return a `&'static str`
@@ -48,7 +49,7 @@ pub(crate) trait GraphemeStorage {
     /// and byte-length check that `Node::find_transition` would do, by going straight to the
     /// char-based linear scan. For Unicode storage it delegates to `find_transition` since
     /// multi-byte graphemes need the full `&str` `HashMap` lookup path.
-    fn gs_find_transition(&self, node: &Node, idx: usize, ch: char) -> Option<u32>;
+    fn gs_find_transition(&self, node: &Node, edges: &[Edge], idx: usize, ch: char) -> Option<u32>;
     /// The first index at or after `from` whose grapheme can begin a match, or [`gs_len`](Self::gs_len).
     ///
     /// Lets the exact scan skip a whole run of graphemes that provably cannot start a match, instead
@@ -77,8 +78,14 @@ impl GraphemeStorage for Vec<(usize, Cow<'_, str>)> {
         crate::structs::grapheme_char(self[idx].1.as_ref())
     }
     #[inline]
-    fn gs_find_transition(&self, node: &Node, idx: usize, _ch: char) -> Option<u32> {
-        node.find_transition(self.gs_text(idx))
+    fn gs_find_transition(
+        &self,
+        node: &Node,
+        edges: &[Edge],
+        idx: usize,
+        _ch: char,
+    ) -> Option<u32> {
+        node.find_transition(edges, self.gs_text(idx))
     }
     #[inline]
     fn gs_skip_unstartable(&self, from: usize) -> usize {
@@ -297,10 +304,16 @@ impl GraphemeStorage for AsciiGraphemes<'_> {
         char::from(self.folded_byte(idx) as u8)
     }
     #[inline]
-    fn gs_find_transition(&self, node: &Node, _idx: usize, ch: char) -> Option<u32> {
+    fn gs_find_transition(
+        &self,
+        node: &Node,
+        edges: &[Edge],
+        _idx: usize,
+        ch: char,
+    ) -> Option<u32> {
         // All graphemes are single-byte ASCII, so skip the &str creation and
         // byte-length check in `find_transition` and go straight to the char scan.
-        node.find_transition_char(ch)
+        node.find_transition_char(edges, ch)
     }
     #[inline]
     fn gs_skip_unstartable(&self, from: usize) -> usize {
