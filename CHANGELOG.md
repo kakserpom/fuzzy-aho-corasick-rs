@@ -58,6 +58,20 @@ Search results are unchanged.
   now; once the nodes are numbered, a child is found among its parent's, which are side by side,
   rather than through a second copy of the map. `SharedSearch` 1.05x on the workload above,
   which also no longer copies each pattern's text to tell patterns apart.
+- **The letters bound no longer counts letters a pattern cannot reach.** A letter cost only if
+  the whole rest of the text lacked it, so in a text of several words searched for words -- a
+  full name against names -- the letters of the other words stood in for a pattern's own. The
+  rest of a pattern, `m` graphemes of it, is matched within the next `m` of the text and one
+  more for each insertion, so the bound is now also worked out for stretches of the text of a
+  ladder of lengths, a wider one at the price of the insertions that reach it. That table has a
+  column per position and a row per node and length, so it is filled only on the edit-limits
+  path, where some pattern may take three edits or more, the text is longer than the longest
+  pattern, and the search has gone on long enough to pay for it; the search then carries on
+  with it from where it is.
+
+  On the workload above: `SharedSearch` 1.27x, one automaton per record 1.10x, an automaton of
+  300 surnames 1.16x; forty names in one text against a record's automaton 2.5x. Strict limits,
+  one-word texts, the 20k-surname automaton and the crate's benchmarks are within 2%.
 
 ### Fixed
 

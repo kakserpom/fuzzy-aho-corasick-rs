@@ -861,8 +861,6 @@ pub(crate) struct LimitProfile {
     pub(crate) max_edits_fast: u8,
 }
 
-/// A compiled, immutable fuzzy Aho–Corasick automaton.
-///
 /// The trie as the letters bound's table is filled from it: per node, what the fill reads of it,
 /// side by side in one array instead of spread over the nodes and their edge lists.
 ///
@@ -875,6 +873,8 @@ pub(crate) struct FillPlan {
     pub(crate) nodes: Box<[FillNode]>,
     /// The distinct letters of the edges ([`Edge::first_char`]), indexed by [`FillNode::letter`].
     pub(crate) letters: Box<[char]>,
+    /// Per node, the most graphemes a pattern through it still has below it.
+    pub(crate) reach: Box<[u32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -935,13 +935,23 @@ impl FillPlan {
             return None;
         }
         plan[nodes.len()].first_child = next_child;
+        // A child comes after its parent, so its reach is settled before its parent reads it.
+        let mut reach = vec![0u32; nodes.len()];
+        for i in (0..nodes.len()).rev() {
+            for child in plan[i].first_child as usize..plan[i + 1].first_child as usize {
+                reach[i] = reach[i].max(reach[child] + 1);
+            }
+        }
         Some(Self {
             nodes: plan.into_boxed_slice(),
             letters: letters.into_boxed_slice(),
+            reach: reach.into_boxed_slice(),
         })
     }
 }
 
+/// A compiled, immutable fuzzy Aho–Corasick automaton.
+///
 /// Built once from a set of [`Pattern`]s via [`FuzzyAhoCorasickBuilder`](crate::FuzzyAhoCorasickBuilder),
 /// then queried repeatedly and shared across threads. Searching is driven by
 /// [`SearchOptions`](crate::SearchOptions); see [`search`](crate::FuzzyAhoCorasick::search) and the

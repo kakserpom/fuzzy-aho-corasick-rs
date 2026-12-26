@@ -453,6 +453,117 @@ fn search_matches_reference_with_per_pattern_limits() {
     }
 }
 
+/// A text of several words searched for words, under limits loose enough that the windowed
+/// letters bound is filled (`letter_bound` in `search.rs`): the bound may only drop states that
+/// reach no match, so the result is still the reference's.
+///
+/// The other sweeps do not get there: their texts are a few graphemes, and a search that short
+/// is over before the table falls due.
+#[test]
+fn search_matches_reference_on_a_text_of_several_words() {
+    use crate::search::WINDOWED_FILLS;
+    const ALPHABET: &[char] = &['a', 'b', 'c', 'd', 'e', 'x', 'y'];
+    const CASES: u32 = 150;
+
+    let fx = Fixture::new();
+    let mut rng = Rng(0x0005_EED0_F5E7_E4A1);
+    WINDOWED_FILLS.with(|fills| fills.set(0));
+
+    for case in 0..CASES {
+        let threshold = [0.3f32, 0.5, 0.6][rng.below(3)];
+        let n_patterns = 2 + rng.below(4);
+        let patterns: Vec<String> = (0..n_patterns)
+            .map(|_| {
+                let len = 2 + rng.below(6);
+                seq(ALPHABET, &mut rng, len)
+            })
+            .collect();
+        // Each pattern with limits of its own, which is what takes the search to the limits path.
+        let limits: Vec<FuzzyLimits> = (0..n_patterns)
+            .map(|_| match rng.below(3) {
+                0 => FuzzyLimits::new().edits(3),
+                1 => FuzzyLimits::new().edits(4),
+                _ => FuzzyLimits::new()
+                    .insertions(2)
+                    .deletions(1 + rng.below(2) as u8)
+                    .substitutions(1 + rng.below(2) as u8)
+                    .swaps(1),
+            })
+            .collect();
+        // Words that are patterns, patterns with a letter changed, or neither.
+        let words = 3 + rng.below(3);
+        let mut text = String::new();
+        for word in 0..words {
+            if word > 0 {
+                text.push(' ');
+            }
+            let mut w: Vec<char> = match rng.below(4) {
+                0 => {
+                    let len = 2 + rng.below(5);
+                    seq(ALPHABET, &mut rng, len).chars().collect()
+                }
+                _ => patterns[rng.below(n_patterns)].chars().collect(),
+            };
+            if rng.below(2) == 0 {
+                let at = rng.below(w.len());
+                match rng.below(3) {
+                    0 => w[at] = ALPHABET[rng.below(ALPHABET.len())],
+                    1 => w.insert(at, ALPHABET[rng.below(ALPHABET.len())]),
+                    _ if w.len() > 1 => {
+                        w.remove(at);
+                    }
+                    _ => {}
+                }
+            }
+            text.extend(w);
+        }
+
+        let engine = FuzzyAhoCorasickBuilder::new()
+            .similarity(fx.similarity)
+            .penalties(fx.penalties.clone())
+            .build(
+                patterns
+                    .iter()
+                    .zip(&limits)
+                    .map(|(p, l)| Pattern::from(p.as_str()).fuzzy(l.clone())),
+            );
+        let refs: Vec<RefPattern<'_>> = patterns
+            .iter()
+            .zip(&limits)
+            .map(|(p, l)| RefPattern {
+                text: p.as_str(),
+                weight: 1.0,
+                limits: Some(to_ref(&l.clone().finalize())),
+            })
+            .collect();
+        let expected = reference_search(
+            &text,
+            &refs,
+            &fx.sim_map,
+            RefConfig {
+                pen: fx.ref_pen,
+                min_symbol_similarity: 0.0,
+                limits: RefLimits::default(),
+                mappings: &[],
+                threshold,
+                case_insensitive: false,
+            },
+        );
+        let got = engine_matches(&engine, &text, threshold);
+        assert_eq!(
+            got, expected,
+            "case {case}: limits={limits:?} threshold={threshold} patterns={patterns:?} \
+             text={text:?}"
+        );
+    }
+
+    let fills = WINDOWED_FILLS.with(std::cell::Cell::get);
+    assert!(
+        fills > u64::from(CASES) / 2,
+        "the windowed bound was filled in only {fills} of {CASES} cases, so this test proved little"
+    );
+}
+
 /// Regression: the dedup key once omitted `matched_end`, on a false invariant.
 ///
 /// For pattern `"yx"` on `"ybyyya"` at `edits(2)`, two alignments reach the same automaton node
