@@ -430,7 +430,10 @@ impl<'h> SharedSearch<'h> {
             }
             found.0.reserve(keys.len());
             for (key, index) in keys {
-                found.insert(key, std::mem::take(&mut by_index[index]));
+                // By position, once for every automaton that takes them (see `matches_for`).
+                let mut matches = std::mem::take(&mut by_index[index]);
+                matches.sort_unstable_by_key(|m| (m.start, m.end));
+                found.insert(key, matches);
             }
         }
         Ok(Self {
@@ -458,9 +461,13 @@ impl<'h> SharedSearch<'h> {
         }
         let haystack: &'a str = self.haystack;
         let mut matches = Vec::new();
+        // The patterns that matched at all: each a run of `matches`, in order of position.
+        let mut runs = 0usize;
         for (pattern_index, pattern) in automaton.patterns.iter().enumerate() {
             let (key, _) = pattern_key(automaton, pattern_index, self.profile).ok()?;
-            matches.extend(self.found.get(key)?.iter().map(|m| FuzzyMatch {
+            let found = self.found.get(key)?;
+            runs += usize::from(!found.is_empty());
+            matches.extend(found.iter().map(|m| FuzzyMatch {
                 insertions: m.insertions,
                 deletions: m.deletions,
                 substitutions: m.substitutions,
@@ -475,8 +482,13 @@ impl<'h> SharedSearch<'h> {
             }));
         }
         // Gathered pattern by pattern; left unranked they come by position, so that the result
-        // does not depend on the order of the automaton's patterns.
-        matches.sort_unstable_by_key(|m| (m.start, m.end, m.pattern_index));
+        // does not depend on the order of the automaton's patterns. Each pattern's are by
+        // position already, so they are merged rather than sorted: this is done for every
+        // automaton, and sorting them anew each time was most of it. (A ranking orders them
+        // whatever order they come in: its comparison leaves no two matches equal.)
+        if runs > 1 && self.order == Order::Unsorted {
+            matches.sort_by_key(|m| (m.start, m.end, m.pattern_index));
+        }
         let mut matches = FuzzyMatches::from_matches(haystack, matches);
         matches.apply(self.order, self.overlap);
         Some(matches)

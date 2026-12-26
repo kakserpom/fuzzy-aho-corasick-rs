@@ -38,6 +38,9 @@ Search results are unchanged.
   insertion is taken; the positions are now taken four at a time, so that the wait is once in
   four. An automaton of 300 surnames 1.13x, a long text 1.29x. And `SharedSearch` hashes a
   pattern's limits as one word, not as five options.
+- **`SharedSearch::matches_for` merges what it once sorted.** A pattern's matches are put in
+  order of position once, when the search is made, rather than for every automaton that takes
+  them; and not at all under a ranking, which orders them whatever order they come in.
 
   On the name-screening workload of 0.8.4 (Russian names, Cyrillic and transliterated,
   per-pattern limits of three edits and more at threshold 0.6), against 0.8.4: `SharedSearch`
