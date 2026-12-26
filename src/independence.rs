@@ -237,12 +237,12 @@ fn sweep(setup: &Setup, seed: u64, cases: u32) -> (usize, Vec<String>) {
                         for (name, engine) in [("alone", &alone), ("together", &together)] {
                             let own_result = engine.search(&haystack, &opts).unwrap();
                             let taken = shared_search.matches_for(engine);
-                            if taken.as_ref().map(&canonical) != Some(canonical(&own_result)) {
+                            if taken.as_ref().map(canonical) != Some(canonical(&own_result)) {
                                 mismatches.push(format!(
                                     "{} SharedSearch {name} {order:?} {overlap:?}\n own={:?}\n taken={:?}",
                                     describe(),
                                     canonical(&own_result),
-                                    taken.as_ref().map(&canonical)
+                                    taken.as_ref().map(canonical)
                                 ));
                             }
                         }
