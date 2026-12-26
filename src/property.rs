@@ -453,23 +453,26 @@ fn search_matches_reference_with_per_pattern_limits() {
     }
 }
 
-/// A text of several words searched for words, under limits loose enough that the windowed
-/// letters bound is filled (`letter_bound` in `search.rs`): the bound may only drop states that
-/// reach no match, so the result is still the reference's.
+/// A text of several words searched for words, under limits loose enough that the completion
+/// bound is filled and has much to drop (`completion_bound` in `search.rs`): it may only drop
+/// states that reach no match, so the result is still the reference's.
 ///
-/// The other sweeps do not get there: their texts are a few graphemes, and a search that short
-/// is over before the table falls due.
+/// The other sweeps search texts of a few graphemes, which a pattern mostly spans.
 #[test]
 fn search_matches_reference_on_a_text_of_several_words() {
-    use crate::search::WINDOWED_FILLS;
+    use crate::search::{BOUND_FILLS, BOUND_STRETCH};
     const ALPHABET: &[char] = &['a', 'b', 'c', 'd', 'e', 'x', 'y'];
     const CASES: u32 = 150;
 
     let fx = Fixture::new();
     let mut rng = Rng(0x0005_EED0_F5E7_E4A1);
-    WINDOWED_FILLS.with(|fills| fills.set(0));
+    BOUND_FILLS.with(|fills| fills.set(0));
 
     for case in 0..CASES {
+        // One table for the text, or one for a few positions of it at a time, as a long text
+        // has: filled again as the windows pass, and knowing nothing past its last position.
+        let stretch = [None, Some((2, 1)), Some((4, 2)), Some((7, 3))][rng.below(4)];
+        BOUND_STRETCH.with(|s| s.set(stretch));
         let threshold = [0.3f32, 0.5, 0.6][rng.below(3)];
         let n_patterns = 2 + rng.below(4);
         let patterns: Vec<String> = (0..n_patterns)
@@ -552,15 +555,16 @@ fn search_matches_reference_on_a_text_of_several_words() {
         let got = engine_matches(&engine, &text, threshold);
         assert_eq!(
             got, expected,
-            "case {case}: limits={limits:?} threshold={threshold} patterns={patterns:?} \
-             text={text:?}"
+            "case {case}: stretch={stretch:?} limits={limits:?} threshold={threshold} \
+             patterns={patterns:?} text={text:?}"
         );
     }
+    BOUND_STRETCH.with(|s| s.set(None));
 
-    let fills = WINDOWED_FILLS.with(std::cell::Cell::get);
+    let fills = BOUND_FILLS.with(std::cell::Cell::get);
     assert!(
         fills > u64::from(CASES) / 2,
-        "the windowed bound was filled in only {fills} of {CASES} cases, so this test proved little"
+        "the bound was filled in only {fills} of {CASES} cases, so this test proved little"
     );
 }
 

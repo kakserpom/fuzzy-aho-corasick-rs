@@ -184,45 +184,38 @@ thread_local! {
     pub(crate) static STATES_EXPANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The letters bound of a fuzzy search (see `search_unsorted_impl`) is computed when the automaton
-/// has no more nodes than this for each grapheme of the text: filling its table takes time in
-/// proportion to the nodes, the search to the text.
-const LETTER_BOUND_NODES_PER_GRAPHEME: usize = 256;
+/// The completion bound of a fuzzy search (see [`FuzzyAhoCorasick::completion_bound`]) is filled
+/// up front when the automaton has no more nodes than this for each grapheme of the text: its
+/// table takes time in proportion to the nodes, the search to the text.
+const BOUND_NODES_PER_GRAPHEME: usize = 16;
 /// A larger automaton has the table filled once the search has shown it to pay: when the states
-/// its windows are projected to take, times this, reach the table's cells. A cell costs about a
-/// nanosecond to fill and a state tens of them, so the table is then a small part of the work.
-const LETTER_BOUND_STATES_PER_CELL: usize = 8;
-/// A window is searched again with the table once the states the search has expanded without it,
-/// times this, reach its cells. A cell costs about a nanosecond to fill and a state on an
-/// automaton that large some tens of them, so the table then costs about twice what has been
-/// spent: early enough to save most of a heavy first window, late enough that a search a few
-/// thousand states long (strict limits on the same automaton) never fills it.
-const LETTER_BOUND_SPENT_PER_CELL: usize = 128;
+/// its windows are projected to take, times this, reach the table's cells. A cell costs about
+/// half a nanosecond to fill and a state tens of them.
+const BOUND_STATES_PER_CELL: usize = 32;
+/// And, on the limits path, in the middle of a window, once the states the search has expanded
+/// without the table, times this, reach its cells: early enough to save most of a heavy first
+/// window.
+const BOUND_SPENT_PER_CELL: usize = 256;
 /// Nor more cells than this (16 MiB of them), whatever the search: the table is per search, and
 /// searches may run in parallel. An automaton of 100k nodes and a text of 15 letters take 1.6M.
-const LETTER_BOUND_MAX_CELLS: usize = 1 << 22;
-/// The margins of the letters bound: its costs are taken a little low and the penalties compared
-/// a little high, as the bound and a match's penalties are sums made in different orders.
-const LETTER_BOUND_COST_MARGIN: f32 = 0.9999;
-/// The lengths of the stretches of text the windowed letters bound is worked out for (see
-/// [`FuzzyAhoCorasick::letter_bound`]), beside the whole rest of the text. A step of two measured
-/// best: each length is a row per node to fill, and a coarser ladder drops fewer states.
-const LETTER_BOUND_WINDOWS: [usize; 8] = [2, 4, 6, 8, 10, 12, 14, 18];
-/// The windowed table is filled once the search has expanded this many states, and one more for
-/// each so many of the table's cells: a search over before that is cheaper than the table (two
-/// microseconds, and a quarter of a nanosecond a cell), one that goes on has most of its states
-/// still ahead.
-const LETTER_WINDOWS_SPENT: usize = 64;
-const LETTER_WINDOWS_CELLS_PER_STATE: usize = 512;
-/// Nor is it filled where no pattern may take this many edits: a window then takes few states,
-/// whatever the text, and the table costs more than they do.
-const LETTER_WINDOWS_MIN_EDITS: usize = 3;
+/// A text too long for that has the table filled for a stretch of it at a time.
+const BOUND_MAX_CELLS: usize = 1 << 22;
+/// A table of no more cells than this is filled whatever the edits allowed (see `worth` in
+/// `search_unsorted_impl`): it costs less than finding out.
+const BOUND_SMALL_CELLS: usize = 2048;
+/// The margins of the bound: its costs are taken a little low and the penalties compared a
+/// little high, as the bound and a match's penalties are sums made in different orders.
+const BOUND_COST_MARGIN: f32 = 0.9999;
+const BOUND_SLACK: f32 = 1e-4;
 #[cfg(test)]
 thread_local! {
-    /// How many windowed tables this thread's searches have filled.
-    pub(crate) static WINDOWED_FILLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many bound tables this thread's searches have filled.
+    pub(crate) static BOUND_FILLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The positions a table covers and its margin, in place of those a search works out: a
+    /// test's way to have a short text take several tables.
+    pub(crate) static BOUND_STRETCH: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
 }
-const LETTER_BOUND_SLACK: f32 = 1e-4;
 
 /// Whether the per-window state-dedup table is worth building, as a compile-time constant.
 ///
@@ -312,216 +305,101 @@ macro_rules! trace {
     ($($arg:tt)*) => {};
 }
 
-/// The letters bound of a search: see [`FuzzyAhoCorasick::letter_bound`].
-#[derive(Default)]
-struct LetterBound {
-    /// Per node and column: the most a state there can have spent and still complete a match.
+/// The completion bound of a search: see [`FuzzyAhoCorasick::completion_bound`].
+struct CompletionBound {
+    /// Per node and position of the text (its length included): the most a state there can have
+    /// spent and still complete a match.
     slack: Vec<f32>,
-    /// Per position of the text (its length included): the column of the suffix from there.
-    column_of: Vec<u32>,
     columns: usize,
+    /// The position of the text the first column is for.
+    from: usize,
+    /// The window from which the table no longer serves, and is to be filled again from there:
+    /// one of a long text covers a stretch of it (see `BOUND_MAX_CELLS`).
+    until: usize,
 }
 
 impl FuzzyAhoCorasick {
-    /// What a state at each node can afford, given the letters the rest of the text lacks: the
-    /// most a pattern completed from the node tolerates at `similarity_threshold`, less what
-    /// its remaining letters absent from the text's suffix cost at least. The columns are the
-    /// distinct sets of letters the suffixes of `text_chars` lack.
+    /// What a state at each node and position of the text can afford: the most, over the
+    /// patterns completed from the node, of what the pattern tolerates at `similarity_threshold`
+    /// less the least its remaining graphemes cost to match from that position on. A state that
+    /// has spent more reaches no match, whatever it does.
     ///
-    /// A letter is a grapheme's `char` ([`grapheme_char`](crate::structs::grapheme_char)). An edge
-    /// of a single-`char` grapheme can be taken exactly only at a grapheme of the text that is that
-    /// same `char`, so whether the rest of the text has its letter is decided exactly. An edge of
-    /// several `char`s ([`MULTI_CHAR`]) may be taken exactly at any such grapheme of the text,
-    /// which the `char` does not tell apart, so it is taken to be present everywhere and to cost
-    /// nothing: the bound stays a bound, only a looser one.
+    /// It is the search's own recurrence run backwards over the trie, a child before its parent
+    /// and the text from its end. A state at a node and a position goes on in one of these ways,
+    /// and affords the most any of them does:
+    /// * it reports a pattern that ends at the node, which tolerates what it tolerates;
+    /// * it deletes a child's grapheme: what the child affords at the same position, less a
+    ///   deletion;
+    /// * it takes the text's grapheme for a child's: what the child affords at the next position,
+    ///   less the substitution -- nothing if they are the same;
+    /// * it swaps: where the text has a child's grapheme next and that of one of the child's own
+    ///   children before it, what that grandchild affords two positions on, less a swap;
+    /// * it inserts: what the node itself affords at the next position, less an insertion.
     ///
-    /// With `windows`, a letter need not be absent from the whole rest of the text to cost: the
-    /// rest of a pattern, `m` graphemes of it, is matched within the next `m + k` of the text,
-    /// where `k` is the insertions the match still takes -- each grapheme of the pattern takes at
-    /// most one of the text, and so does each insertion. So a state affords the most, over `k`, of
-    /// what its patterns tolerate less `k` insertions and less the letters absent from that
-    /// stretch. It is worked out for a ladder of stretch lengths ([`LETTER_BOUND_WINDOWS`]) rather
-    /// than each: a node takes the shortest that holds its reach for free, and each longer one
-    /// for the insertions that get past the one before it; a pattern below the node that is
-    /// shorter than its reach only has a stretch longer than it needs. There is then a column per
-    /// position of the text. In a text of several words searched for words, this is what keeps
-    /// the letters of the other words from counting for a pattern they are out of reach of.
+    /// The edit limits are left out, so a state the bound keeps may still be one the limits stop;
+    /// and every cost is taken at least as low as the search takes it, which keeps this a bound:
+    /// a letter is a grapheme's `char` ([`grapheme_char`](crate::structs::grapheme_char)), and two
+    /// graphemes of several `char`s ([`MULTI_CHAR`](crate::structs::MULTI_CHAR)), which the `char`
+    /// does not tell apart, are taken to be the same.
+    ///
+    /// The table is for the positions `from..=from + span` of the text, or to its end if that
+    /// comes first. Where it stops short, nothing is known of the text past it, and a state at
+    /// its last position is taken to afford all that its patterns tolerate; that is far too much
+    /// only within a pattern's length of the end, so the table is to be filled again `margin`
+    /// positions before it ([`CompletionBound::until`]).
+    ///
+    /// `None` if the trie is not laid out for it (see [`FillPlan`](crate::structs::FillPlan)).
     #[inline(never)]
-    fn letter_bound(
+    fn completion_bound(
         &self,
         text_chars: &[char],
         similarity_threshold: f32,
-        windows: bool,
-    ) -> Option<LetterBound> {
-        use crate::structs::MULTI_CHAR;
-        let mut column_of: Vec<u32> = vec![0; text_chars.len() + 1];
-        // The suffixes of the text, from the empty one: a letter is absent from them up to the
-        // column where it first appears (`present_from`), and present from there on. ASCII in an
-        // array, the rest -- a handful of letters in any one text -- in a map.
-        let mut present_ascii = [u32::MAX; 128];
-        let mut present_other: FxHashMap<char, u32> = FxHashMap::default();
-        // The letters of the text, each once: what an absent letter may be substituted for.
-        let mut present: Vec<char> = Vec::new();
-        let mut columns = 1usize;
-        for (j, &ch) in text_chars.iter().enumerate().rev() {
-            let first = match present_ascii.get_mut(ch as usize) {
-                Some(first) => first,
-                None => present_other.entry(ch).or_insert(u32::MAX),
-            };
-            if *first == u32::MAX {
-                *first = columns as u32;
-                present.push(ch);
-                columns += 1;
-            }
-            column_of[j] = (columns - 1) as u32;
-        }
-        let present_from = |letter: char| -> usize {
-            if letter == MULTI_CHAR {
-                return 0;
-            }
-            let first = match present_ascii.get(letter as usize) {
-                Some(&first) => first,
-                None => present_other.get(&letter).copied().unwrap_or(u32::MAX),
-            };
-            (first as usize).min(columns)
-        };
-        // What a letter the text has none left of costs at least: deleted, or substituted
-        // for the letter of the text most like it. Worked out for the letters met only, and
-        // a little low, as a bound that is summed in another order than a match's penalties.
-        let mut missing_ascii = [f32::NAN; 128];
-        let mut missing_other: FxHashMap<char, f32> = FxHashMap::default();
-        let mut cost_of = |letter: char| -> f32 {
-            let cached = match missing_ascii.get_mut(letter as usize) {
-                Some(cost) => cost,
-                None => missing_other.entry(letter).or_insert(f32::NAN),
-            };
-            if cached.is_nan() {
-                let mut least = self.penalties.deletion;
-                for &other in &present {
-                    if other == letter {
-                        continue;
-                    }
-                    let sim = similarity_of(self.similarity, letter, other);
-                    if sim >= self.min_symbol_similarity {
-                        least = least.min(self.penalties.substitution * (1.0 - sim));
-                    }
-                }
-                *cached = least.max(0.0) * LETTER_BOUND_COST_MARGIN;
-            }
-            *cached
-        };
+        from: usize,
+        span: usize,
+        margin: usize,
+    ) -> Option<CompletionBound> {
+        let to = text_chars.len().min(from.saturating_add(span));
+        let cut_short = to < text_chars.len();
+        let text_chars = &text_chars[from..to];
         let plan = self
             .fill_plan
             .get_or_init(|| crate::structs::FillPlan::new(&self.nodes, &self.patterns))
             .as_ref()?;
-        if windows {
-            #[cfg(test)]
-            WINDOWED_FILLS.with(|fills| fills.set(fills.get() + 1));
-            // The classes of stretches: one per length of the ladder that some pattern's rest
-            // is not well within, and the whole rest of the text. `table` has a row per node and
-            // class -- what the node's patterns tolerate less their letters absent from the
-            // stretch of that length from each position -- and `letter_rows` what each letter
-            // costs there. A node needs no class shorter than its own reach, nor do its
-            // ancestors, whose reach is longer: those rows are left unfilled.
-            let reach = plan.reach[0] as usize;
-            let lens = &LETTER_BOUND_WINDOWS
-                [..LETTER_BOUND_WINDOWS.partition_point(|&len| len <= reach + 2)];
-            let classes = lens.len() + 1;
-            let cols = text_chars.len() + 1;
-            let width = classes * cols;
-            let mut letter_rows = vec![0f32; plan.letters.len() * width];
-            // How far the next occurrence of the letter is from each position (past any stretch
-            // where there is none).
-            let mut ahead: Vec<usize> = vec![0; cols];
-            for (row, &letter) in letter_rows.chunks_exact_mut(width).zip(plan.letters.iter()) {
-                if letter == MULTI_CHAR {
-                    continue;
-                }
-                let cost = cost_of(letter);
-                if present_from(letter) >= columns {
-                    row.fill(cost);
-                    continue;
-                }
-                let mut next = usize::MAX;
-                for (j, ahead) in ahead.iter_mut().enumerate().rev() {
-                    if text_chars.get(j) == Some(&letter) {
-                        next = j;
+        #[cfg(test)]
+        BOUND_FILLS.with(|fills| fills.set(fills.get() + 1));
+        let letters = &plan.letters;
+        let len = text_chars.len();
+        let columns = len + 1;
+        let (deletion, insertion, swap) = (
+            self.penalties.deletion * BOUND_COST_MARGIN,
+            self.penalties.insertion * BOUND_COST_MARGIN,
+            self.penalties.swap * BOUND_COST_MARGIN,
+        );
+        // Per letter of the automaton, what taking it for each grapheme of the text costs
+        // (infinity where the two are too unlike to be substituted), and where the text has it.
+        let mut taken = vec![0f32; letters.len() * columns];
+        let mut found: Vec<u32> = Vec::new();
+        let mut found_from: Vec<u32> = Vec::with_capacity(letters.len() + 1);
+        for (row, &letter) in taken.chunks_exact_mut(columns).zip(letters.iter()) {
+            found_from.push(found.len() as u32);
+            for (j, (cost, &ch)) in row.iter_mut().zip(text_chars).enumerate() {
+                *cost = if letter == ch {
+                    found.push(j as u32);
+                    0.0
+                } else {
+                    let similarity = similarity_of(self.similarity, letter, ch);
+                    if similarity < self.min_symbol_similarity {
+                        f32::INFINITY
+                    } else {
+                        self.penalties.substitution * (1.0 - similarity) * BOUND_COST_MARGIN
                     }
-                    *ahead = next.wrapping_sub(j).min(usize::MAX - j);
-                }
-                for (class, &len) in row.chunks_exact_mut(cols).zip(lens) {
-                    for (slot, &ahead) in class.iter_mut().zip(&ahead) {
-                        *slot = if ahead >= len { cost } else { 0.0 };
-                    }
-                }
-                for (slot, &ahead) in row[lens.len() * cols..].iter_mut().zip(&ahead) {
-                    *slot = if ahead >= cols { cost } else { 0.0 };
-                }
+                };
             }
-            let insertion = self.penalties.insertion * LETTER_BOUND_COST_MARGIN;
-            let mut table: Vec<f32> = vec![0.0; self.nodes.len() * width];
-            let mut slack: Vec<f32> = vec![0.0; self.nodes.len() * cols];
-            for i in (0..self.nodes.len()).rev() {
-                let node = plan.nodes[i];
-                let children = node.first_child as usize..plan.nodes[i + 1].first_child as usize;
-                let reach = plan.reach[i] as usize;
-                let first = lens.partition_point(|&len| len < reach);
-                let from = first * cols;
-                let (head, below) = table.split_at_mut((i + 1) * width);
-                let row = &mut head[i * width + from..];
-                row.fill(node.own_len - node.own_over_weight * similarity_threshold);
-                for c in children {
-                    let cost = &letter_rows[plan.nodes[c].letter as usize * width + from..];
-                    let child = &below[(c - i - 1) * width + from..(c - i) * width];
-                    for ((best, &below), &cost) in row.iter_mut().zip(child).zip(cost) {
-                        *best = best.max(below - cost);
-                    }
-                }
-                // What a state here affords: the rest of its pattern lies within the shortest
-                // stretch that holds the node's reach, or within a longer one at the price of
-                // the insertions it takes to get past the one before.
-                let out = &mut slack[i * cols..(i + 1) * cols];
-                out.copy_from_slice(&row[..cols]);
-                for c in first + 1..classes {
-                    let charge = insertion * (lens[c - 1] + 1 - reach) as f32;
-                    let wider = &row[(c - first) * cols..(c - first + 1) * cols];
-                    for (best, &wider) in out.iter_mut().zip(wider) {
-                        *best = best.max(wider - charge);
-                    }
-                }
-            }
-            return Some(LetterBound {
-                slack,
-                column_of: (0..cols as u32).collect(),
-                columns: cols,
-            });
         }
-        // Per letter of the automaton: the columns it is absent from, and what it costs there.
-        // On the stack for the usual few dozen letters, as the table of a small automaton is
-        // filled for every search.
-        let mut cost = |letter: char| {
-            let absent_below = present_from(letter);
-            let cost = if absent_below > 0 {
-                cost_of(letter)
-            } else {
-                0.0
-            };
-            (absent_below, cost)
-        };
-        let mut few = [(0usize, 0.0f32); 64];
-        let many: Vec<(usize, f32)>;
-        let letter_cost: &[(usize, f32)] = if plan.letters.len() <= few.len() {
-            for (slot, &letter) in few.iter_mut().zip(plan.letters.iter()) {
-                *slot = cost(letter);
-            }
-            &few[..plan.letters.len()]
-        } else {
-            many = plan.letters.iter().map(|&letter| cost(letter)).collect();
-            &many
-        };
+        found_from.push(found.len() as u32);
         let mut slack: Vec<f32> = vec![0.0; self.nodes.len() * columns];
-        // A child comes after its parent, so one pass from the last node settles every row before
-        // its parent reads it.
+        // A child comes after its parent, so one pass from the last node settles every row
+        // before its parent reads it.
         for i in (0..self.nodes.len()).rev() {
             let node = plan.nodes[i];
             let children = node.first_child as usize..plan.nodes[i + 1].first_child as usize;
@@ -530,19 +408,46 @@ impl FuzzyAhoCorasick {
             // What the patterns that end here tolerate: their ceiling.
             row.fill(node.own_len - node.own_over_weight * similarity_threshold);
             for c in children {
-                let (absent_below, cost) = letter_cost[plan.nodes[c].letter as usize];
-                let child = (c - i - 1) * columns;
-                let child = &below[child..child + columns];
-                for (k, (best, &below)) in row.iter_mut().zip(child).enumerate() {
-                    let cost = if k < absent_below { cost } else { 0.0 };
-                    *best = best.max(below - cost);
+                let letter = plan.nodes[c].letter as usize;
+                let cost = &taken[letter * columns..(letter + 1) * columns];
+                let child = &below[(c - i - 1) * columns..(c - i) * columns];
+                for (((best, &here), &next), &cost) in
+                    row.iter_mut().zip(child).zip(&child[1..]).zip(cost)
+                {
+                    *best = best.max(here - deletion).max(next - cost);
+                }
+                row[len] = row[len].max(child[len] - if cut_short { 0.0 } else { deletion });
+                let grandchildren =
+                    plan.nodes[c].first_child as usize..plan.nodes[c + 1].first_child as usize;
+                if grandchildren.is_empty() {
+                    continue;
+                }
+                let next_is_child =
+                    &found[found_from[letter] as usize..found_from[letter + 1] as usize];
+                for j in next_is_child.iter().filter_map(|&at| at.checked_sub(1)) {
+                    let j = j as usize;
+                    for g in grandchildren.clone() {
+                        if letters[plan.nodes[g].letter as usize] == text_chars[j] {
+                            row[j] = row[j].max(below[(g - i - 1) * columns + j + 2] - swap);
+                        }
+                    }
                 }
             }
+            let mut after = row[len];
+            for best in row[..len].iter_mut().rev() {
+                after = best.max(after - insertion);
+                *best = after;
+            }
         }
-        Some(LetterBound {
+        Some(CompletionBound {
             slack,
-            column_of,
             columns,
+            from,
+            until: if cut_short {
+                to.saturating_sub(margin).max(from + 1)
+            } else {
+                usize::MAX
+            },
         })
     }
 }
@@ -1623,67 +1528,85 @@ impl FuzzyAhoCorasick {
             }
         };
 
-        // The letters bound. A letter of a pattern that the rest of the text does not have is
-        // deleted or substituted, whichever way the match goes on (a swap takes two letters of
-        // the text for two of the pattern; an insertion takes none of the pattern's). So a state
-        // at a node, with the text consumed up to `j`, can afford no more than the most a
-        // pattern completed from the node tolerates, less what that pattern's remaining letters
-        // absent from `text[j..]` cost at least. `slack[node * columns + column_of[j]]` is that
-        // amount; the columns are the distinct sets of letters the text's suffixes lack, far
-        // fewer than its positions.
+        // The completion bound (see `completion_bound`): `slack[node * columns + j]` is the most
+        // a state at the node, with the text consumed up to `j`, can have spent and still
+        // complete a match -- exactly so but for the edit limits, which it leaves out.
         //
-        // The table costs a pass over the whole automaton per column, so it is for the searches
-        // it pays for: those that may make two edits or more and whose longest pattern tolerates
-        // two missing letters. Not with mappings, where one grapheme of the text can take several
-        // of the pattern, and not with a beam, as the ceiling is not.
+        // The table costs a pass over the whole automaton per position of the text, so it is for
+        // the searches it pays for: those that may make two edits or more and whose longest
+        // pattern tolerates two missing letters. Not with mappings, where one grapheme of the
+        // text can take several of the pattern, and not with a beam, as the ceiling is not.
         //
         // When the automaton is small beside the text it is filled up front. Otherwise whether it
-        // pays depends on how many states the search expands, which only the search tells: the
-        // same automaton and text take hundreds of times more states under loose limits than
-        // under strict ones. So the first windows are searched without it, and it is filled once
-        // the states they took, carried over the windows left, outweigh its cells -- the way
-        // `auto_beam` caps a search by what it has spent. Bounding a search part-way is sound:
-        // the bound only drops states that cannot reach a match.
+        // pays depends on how many states the search expands, which only the search tells. So the
+        // first windows are searched without it, and it is filled once the states they took,
+        // carried over the windows left, outweigh its cells -- the way `auto_beam` caps a search
+        // by what it has spent. Bounding a search part-way is sound: the bound only drops states
+        // that cannot reach a match.
         //
         // Made of const generics only, so a constant in each instantiation.
         let boundable = !MAPPINGS && MAX_EDITS_FAST >= 2;
         // The limits path (`MAX_EDITS_FAST == 255`: edit limits per pattern or profile), whose
         // states cost the most and are the most numerous, also tests the bound on a state before
         // it is queued, as the ceiling is, and not only once it is dequeued (7-20% there), and
-        // restarts a window that turns out heavy with the bound (below). On the fixed-budget
+        // fills it in the middle of a window that turns out heavy (below). On the fixed-budget
         // paths, whose searches are typically a few microseconds, either measured 2-10% slower,
         // so they leave the test to the dequeue and fill the bound between windows only.
         let limits_path = MAX_EDITS_FAST == 255;
         let can_bound =
             boundable && prune_at_push && max_penalties >= 2.0 * pen.deletion.min(pen.substitution);
-        // An upper bound on the table's cells: a column per distinct letter of the text, and one.
         let bound_cells = trie.len().saturating_mul(text_chars.len() + 1);
-        let mut bound: Option<LetterBound> = None;
-        // The windowed table (see `letter_bound`), which takes the place of the plain one once
-        // the search has shown itself long enough to pay for it. On the limits path only, whose
-        // states are the costly ones; where the text goes on well past the longest pattern, as the
-        // stretches a pattern is held to are otherwise most of the text anyway; and where the
-        // patterns have edits enough to spend that a window takes many states.
-        let window_cells = bound_cells.saturating_mul(LETTER_BOUND_WINDOWS.len() + 1);
-        let mut windows_pending = limits_path
-            && can_bound
-            && pen.insertion > 0.0
-            && text_chars.len() as f32 > root.prune_len + 2.0
-            && window_cells <= LETTER_BOUND_MAX_CELLS
-            && {
-                let most = profile.gate_bounds(profile.get_node_limits(0));
-                let each = usize::from(most.insertions)
-                    + usize::from(most.deletions)
-                    + usize::from(most.substitutions)
-                    + usize::from(most.swaps);
-                each.min(usize::from(most.edits)) >= LETTER_WINDOWS_MIN_EDITS
-            };
-        // The states expanded while it is pending.
-        let mut seen_states = 0usize;
+        // Under limits of an edit or two with no deletion among them, it is the limits that stop
+        // a state, not what it has spent: the table then drops next to nothing, and costs as
+        // much as the search (strict limits on a few hundred patterns measured 1.5-2x slower
+        // with it). A deletion is what multiplies the states: one for every child of every node.
+        let worth = !limits_path || {
+            let most = profile.gate_bounds(profile.get_node_limits(0));
+            let each = usize::from(most.insertions)
+                + usize::from(most.deletions)
+                + usize::from(most.substitutions)
+                + usize::from(most.swaps);
+            let edits = each.min(usize::from(most.edits));
+            edits >= 3 || (edits >= 2 && most.deletions >= 1)
+        };
+        let mut bound: Option<CompletionBound> = None;
         // Whether filling the table is still to be decided.
-        let mut bound_pending = can_bound && bound_cells <= LETTER_BOUND_MAX_CELLS;
-        if bound_pending && trie.len() <= LETTER_BOUND_NODES_PER_GRAPHEME * text_chars.len() {
-            bound = self.letter_bound(text_chars, similarity_threshold, false);
+        // The positions a table may cover, and how far short of its end it stops serving: by
+        // the longest pattern and the insertions a match can pay for, past which no state of a
+        // window goes.
+        // (Worked out where the bound can be filled only: a search of a few hundred nanoseconds
+        // has no time for a division it does not use.)
+        let bound_span = if can_bound {
+            (BOUND_MAX_CELLS / trie.len().max(1)).saturating_sub(1)
+        } else {
+            0
+        };
+        // A float cast saturates: a negative or an infinite quotient is no stretch or no bound.
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let bound_margin = if can_bound && pen.insertion > 0.0 {
+            root.prune_len as usize + (max_penalties / pen.insertion) as usize + 2
+        } else {
+            usize::MAX
+        };
+        #[cfg(test)]
+        let (bound_span, bound_margin) =
+            BOUND_STRETCH.with(|stretch| stretch.get().unwrap_or((bound_span, bound_margin)));
+        macro_rules! fill_bound {
+            ($from:expr) => {
+                self.completion_bound(
+                    text_chars,
+                    similarity_threshold,
+                    $from,
+                    bound_span,
+                    bound_margin,
+                )
+            };
+        }
+        let mut bound_pending = can_bound
+            && (text_chars.len() <= bound_span || bound_span / 2 >= bound_margin)
+            && (worth || bound_cells <= BOUND_SMALL_CELLS);
+        if bound_pending && trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len() {
+            bound = fill_bound!(0);
             bound_pending = false;
         }
         // The windows searched so far without the table, and the states they queued.
@@ -1733,35 +1656,30 @@ impl FuzzyAhoCorasick {
             if bound_pending && unbounded_windows > 0 {
                 let windows_left = text_chars.len() - start;
                 let projected = unbounded_states / unbounded_windows * windows_left;
-                if projected.saturating_mul(LETTER_BOUND_STATES_PER_CELL) >= bound_cells {
-                    bound = self.letter_bound(text_chars, similarity_threshold, false);
+                if projected.saturating_mul(BOUND_STATES_PER_CELL) >= bound_cells {
+                    bound = fill_bound!(start);
                     bound_pending = false;
                 }
             }
-            // Where in this window's queue the windowed table falls due.
-            let windows_at = if windows_pending {
-                (LETTER_WINDOWS_SPENT + window_cells / LETTER_WINDOWS_CELLS_PER_STATE)
-                    .saturating_sub(seen_states)
+            if bound.as_ref().is_some_and(|bound| start >= bound.until) {
+                bound = fill_bound!(start);
+            }
+            // On the limits path, a window that turns out to expand enough states to pay for the
+            // table on its own is not left to finish without it: the table is filled where the
+            // search is, and the search goes on with it. What the table drops could not have
+            // matched, so the states queued so far stand.
+            let mut fill_at = if bound_pending {
+                (bound_cells.min(BOUND_MAX_CELLS) / BOUND_SPENT_PER_CELL)
+                    .saturating_sub(unbounded_states)
             } else {
                 usize::MAX
             };
-            // On the limits path, a window that turns out to expand enough states to pay for the
-            // table on its own is not left to finish without it: the table is filled and the
-            // window searched again from its start, which reports nothing the first attempt did
-            // not or would not have (`best` keeps the best match of each span). What the first
-            // attempt spent is about half of what the table then costs.
-            let mut restart_at = if bound_pending {
-                (bound_cells / LETTER_BOUND_SPENT_PER_CELL).saturating_sub(unbounded_states)
-            } else {
-                usize::MAX
-            }
-            .min(windows_at);
             let mut resume = false;
             let mut q_idx = 0;
             'attempt: loop {
-                let (slack, column_of, columns) = match &bound {
-                    Some(b) => (b.slack.as_slice(), b.column_of.as_slice(), b.columns),
-                    None => (&[][..], &[][..], 0),
+                let (slack, columns, bound_from) = match &bound {
+                    Some(b) => (b.slack.as_slice(), b.columns, b.from),
+                    None => (&[][..], 0, 0),
                 };
                 // A compile-time `false` where the bound can never be filled.
                 let bounded = boundable && bound.is_some();
@@ -1770,10 +1688,13 @@ impl FuzzyAhoCorasick {
                 // the searches that never fill the bound measured 5-15% slower for it.
                 macro_rules! affordable {
                     ($node:expr, $penalties:expr, $j:expr) => {
-                        !bounded
-                            || $penalties
-                                <= slack[$node as usize * columns + column_of[$j as usize] as usize]
-                                    + LETTER_BOUND_SLACK
+                        !bounded || {
+                            // Past the table's last position nothing is known, and all goes.
+                            let column = ($j as usize).wrapping_sub(bound_from);
+                            column >= columns
+                                || $penalties
+                                    <= slack[$node as usize * columns + column] + BOUND_SLACK
+                        }
                     };
                 }
                 macro_rules! live_at {
@@ -1810,15 +1731,11 @@ impl FuzzyAhoCorasick {
                     q_idx = 0;
                 }
                 while q_idx < queue.len() {
-                    if limits_path && q_idx >= restart_at {
-                        // The windowed table takes over where the search is: what it drops
-                        // could not have matched, so the states queued so far stand.
-                        let windows = q_idx >= windows_at;
-                        bound = self.letter_bound(text_chars, similarity_threshold, windows);
+                    if limits_path && q_idx >= fill_at {
+                        bound = fill_bound!(start as usize);
                         bound_pending = false;
-                        windows_pending &= !windows;
-                        restart_at = if windows { usize::MAX } else { windows_at };
-                        resume = windows;
+                        fill_at = usize::MAX;
+                        resume = true;
                         continue 'attempt;
                     }
                     // Beam pruning: if queue grows too large, keep only best candidates
@@ -2436,9 +2353,6 @@ impl FuzzyAhoCorasick {
             if bound_pending {
                 unbounded_windows += 1;
                 unbounded_states += queue.len();
-            }
-            if windows_pending {
-                seen_states += queue.len();
             }
             // Automatic beam: accumulate the states this window expanded and, once the running total
             // crosses the budget, beam the frontier for all remaining windows. Checked per window

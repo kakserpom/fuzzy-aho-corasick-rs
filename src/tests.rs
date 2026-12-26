@@ -2507,7 +2507,7 @@ fn multi_char_grapheme_edge_is_not_its_first_char() {
     }
 }
 
-/// The letters bound prunes a state whose patterns need letters the rest of the text lacks —
+/// The completion bound prunes a state whose patterns need letters the rest of the text lacks —
 /// not one that can still pay for them: a letter deleted at the very end of the text, where no
 /// letter is left at all, and the letters of a pattern among many that the text has none of.
 #[test]

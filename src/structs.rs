@@ -861,7 +861,7 @@ pub(crate) struct LimitProfile {
     pub(crate) max_edits_fast: u8,
 }
 
-/// The trie as the letters bound's table is filled from it: per node, what the fill reads of it,
+/// The trie as the completion bound's table is filled from it: per node, what the fill reads of it,
 /// side by side in one array instead of spread over the nodes and their edge lists.
 ///
 /// The nodes are numbered breadth first, so the children of node `i` are the nodes
@@ -873,8 +873,6 @@ pub(crate) struct FillPlan {
     pub(crate) nodes: Box<[FillNode]>,
     /// The distinct letters of the edges ([`Edge::first_char`]), indexed by [`FillNode::letter`].
     pub(crate) letters: Box<[char]>,
-    /// Per node, the most graphemes a pattern through it still has below it.
-    pub(crate) reach: Box<[u32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -935,17 +933,9 @@ impl FillPlan {
             return None;
         }
         plan[nodes.len()].first_child = next_child;
-        // A child comes after its parent, so its reach is settled before its parent reads it.
-        let mut reach = vec![0u32; nodes.len()];
-        for i in (0..nodes.len()).rev() {
-            for child in plan[i].first_child as usize..plan[i + 1].first_child as usize {
-                reach[i] = reach[i].max(reach[child] + 1);
-            }
-        }
         Some(Self {
             nodes: plan.into_boxed_slice(),
             letters: letters.into_boxed_slice(),
-            reach: reach.into_boxed_slice(),
         })
     }
 }
@@ -991,7 +981,7 @@ pub struct FuzzyAhoCorasick {
     /// chain for suffix patterns entirely. Hoisted out of the haystack loop, so it costs one
     /// perfectly-predicted test per position rather than a node load.
     pub(crate) has_suffix_patterns: bool,
-    /// The trie laid out for filling the letters bound's table (see [`FillPlan`]), made the first
+    /// The trie laid out for filling the completion bound's table (see [`FillPlan`]), made the first
     /// time a search fills one, so that an automaton which never does carries none.
     pub(crate) fill_plan: std::sync::OnceLock<Option<FillPlan>>,
     /// Multi-character mapping transitions, keyed by the node they apply from. Stored out-of-line

@@ -6,6 +6,36 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Search results are unchanged.
+
+### Changed
+
+- **A fuzzy search drops every state that cannot complete a match.** The letters bound of 0.8.3
+  and its windowed form of 0.8.4 took what a pattern's remaining letters cost at least from which
+  of them the text lacks. The bound is now exact: what a state at a node and a position of the
+  text can have spent and still complete a match -- the most, over the patterns below the node,
+  of what the pattern tolerates less the least its remaining graphemes cost to match from there.
+  It is the search's own recurrence (delete, substitute, swap, insert) run backwards over the
+  trie, a row per node and a column per position: a third of the windowed table's work, and
+  nothing left for a tighter one to drop but what the edit limits stop, which it leaves out.
+  It takes the place of both.
+- **A long text has the bound too.** The table is capped at 16 MiB, which a document times an
+  automaton of any size exceeds; the search then went without. It is now filled for a stretch
+  of the text at a time, and again as the windows near its end.
+- **The table is not filled under limits that leave it nothing to drop**: an edit or two with no
+  deletion among them, where it is the limits that stop a state. Those searches paid for the
+  letters bound's table and now do not.
+- **Building folds each distinct grapheme once**, not each occurrence, and splits an ASCII
+  pattern by bytes.
+
+  On the name-screening workload of 0.8.4 (Russian names, Cyrillic and transliterated,
+  per-pattern limits of three edits and more at threshold 0.6), against 0.8.4: `SharedSearch`
+  1.8x, one automaton per record 2.5x, an automaton of 300 to 3000 surnames 3.7-4.5x, of 20k
+  1.8x; a 70k-grapheme document against 300 surnames 11x, against one record's automaton 4.7x.
+  A fixed budget of three edits 2.2-2.7x, of two 1.3-1.5x. Strict limits 1.1-1.8x. Building the
+  20k automaton 1.26x. The crate's benchmarks: `edits(2)` at threshold 0.6 1.36x, the others
+  within the 3% that code placement moves them by.
+
 ## [0.8.4] - 2026-12-26
 
 Search results are unchanged.
