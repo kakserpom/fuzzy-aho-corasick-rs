@@ -368,8 +368,22 @@ impl FuzzyAhoCorasickBuilder {
         // cost.
         let mut graphemes: Vec<String> = Vec::new();
         let mut interned: FxHashMap<String, u32> = FxHashMap::default();
+        // A pattern adds at most a node per byte, so a small automaton never outgrows this. A
+        // large one shares most of its prefixes, and has the map grow rather than take a byte's
+        // worth for each of them up front.
         let mut child_of: FxHashMap<u64, u32> = FxHashMap::default();
-        let key = |node: u32, grapheme: u32| u64::from(node) << 32 | u64::from(grapheme);
+        child_of.reserve(
+            patterns
+                .iter()
+                .map(|p| p.pattern.len())
+                .sum::<usize>()
+                .min(1 << 12),
+        );
+        // The node in the low half: `FxHasher` is one multiply, so the low bits of a hash -- the
+        // ones a `HashMap` picks the bucket by -- are made of the key's low bits alone, and with
+        // the grapheme there a trie's nodes were crowded into as many chains as it has letters.
+        // That was two thirds of building 20,000 surnames.
+        let key = |node: u32, grapheme: u32| u64::from(grapheme) << 32 | u64::from(node);
         let mut parent: Vec<u32> = vec![0];
         let mut edge_grapheme: Vec<u32> = vec![0];
         let mut weight: Vec<f32> = vec![0.0];
@@ -489,16 +503,26 @@ impl FuzzyAhoCorasickBuilder {
             .collect();
         #[cfg(not(debug_assertions))]
         drop(parent);
-        let child_of: FxHashMap<u64, u32> = child_of
-            .into_iter()
-            .map(|(k, child)| {
-                let node = renumbered[(k >> 32) as usize];
-                (key(node, k as u32), renumbered[child as usize])
-            })
-            .collect();
+        drop(child_of);
         drop(order);
         drop(renumbered);
         let children_of = |node: usize| child_start[node] as usize..child_start[node + 1] as usize;
+        // A node's child on a grapheme, now that a node's children are consecutive: found among
+        // them, or for the root, which can have dozens, in a table by grapheme. (`0` is no child:
+        // the root is no node's child.)
+        let mut root_child = vec![0u32; graphemes.len()];
+        for child in children_of(0) {
+            root_child[edge_grapheme[child] as usize] = child as u32;
+        }
+        let find_child = |node: u32, grapheme: u32| -> Option<u32> {
+            if node == 0 {
+                Some(root_child[grapheme as usize]).filter(|&child| child != 0)
+            } else {
+                children_of(node as usize)
+                    .find(|&child| edge_grapheme[child] == grapheme)
+                    .map(|child| child as u32)
+            }
+        };
 
         #[cfg(debug_assertions)]
         let mut nodes: Vec<Node> = (0..node_count)
@@ -532,10 +556,15 @@ impl FuzzyAhoCorasickBuilder {
             for next in children_of(current) {
                 let g = edge_grapheme[next];
                 let mut fail = nodes[current].fail;
-                while fail != 0 && !child_of.contains_key(&key(fail, g)) {
+                let fallback = loop {
+                    if let Some(child) = find_child(fail, g) {
+                        break child;
+                    }
+                    if fail == 0 {
+                        break 0;
+                    }
                     fail = nodes[fail as usize].fail;
-                }
-                let fallback = child_of.get(&key(fail, g)).copied().unwrap_or(0);
+                };
                 nodes[next].fail = fallback;
 
                 // NB: a node's `output` deliberately holds only the patterns that end *at* that
@@ -719,11 +748,9 @@ impl FuzzyAhoCorasickBuilder {
                     let mut cur = start as u32;
                     let mut ok = true;
                     for g in pat {
-                        if let Some(nx) = interned
-                            .get(g.as_str())
-                            .and_then(|&g| child_of.get(&key(cur, g)))
+                        if let Some(nx) = interned.get(g.as_str()).and_then(|&g| find_child(cur, g))
                         {
-                            cur = *nx;
+                            cur = nx;
                         } else {
                             ok = false;
                             break;

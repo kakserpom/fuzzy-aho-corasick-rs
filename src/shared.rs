@@ -10,7 +10,45 @@ use crate::{
 /// What tells one pattern's matches from another's: its text, its weight and the edit limits it
 /// has under the profile searched. Two patterns equal in these match the same spans with the same
 /// similarities, whichever automaton holds them.
-type Key = (String, u32, Option<[Option<NumEdits>; 5]>);
+///
+/// Borrowed from the automaton that holds the pattern, so that telling patterns apart copies
+/// none of them.
+type Key<'a> = (&'a str, u32, Option<[Option<NumEdits>; 5]>);
+
+/// The matches of the patterns of one text that have one weight and limits.
+struct Variant {
+    weight: u32,
+    limits: Option<[Option<NumEdits>; 5]>,
+    found: Vec<Found>,
+}
+
+/// The matches of every pattern searched, by its [`Key`]: by text, then by the rest, so that a
+/// key looks them up without being made owned.
+#[derive(Default)]
+struct FoundByKey(FxHashMap<String, Vec<Variant>>);
+
+impl FoundByKey {
+    fn insert(&mut self, (text, weight, limits): Key<'_>, found: Vec<Found>) {
+        let variant = Variant {
+            weight,
+            limits,
+            found,
+        };
+        if let Some(variants) = self.0.get_mut(text) {
+            variants.push(variant);
+        } else {
+            self.0.insert(text.to_owned(), vec![variant]);
+        }
+    }
+
+    fn get(&self, (text, weight, limits): Key<'_>) -> Option<&[Found]> {
+        self.0
+            .get(text)?
+            .iter()
+            .find(|variant| variant.weight == weight && variant.limits == limits)
+            .map(|variant| variant.found.as_slice())
+    }
+}
 
 /// A [`FuzzyMatch`] less its pattern and its text.
 #[derive(Clone, Copy)]
@@ -271,7 +309,7 @@ pub struct SharedSearch<'h> {
     settings: Option<Settings>,
     /// The matches of every pattern searched; an entry with none for a pattern that matched
     /// nothing, so that a pattern never searched can be told from it.
-    found: FxHashMap<Key, Vec<Found>>,
+    found: FoundByKey,
 }
 
 impl<'h> SharedSearch<'h> {
@@ -293,7 +331,7 @@ impl<'h> SharedSearch<'h> {
         opts: &SearchOptions,
     ) -> Result<Self, SearchError> {
         let mut settings: Option<Settings> = None;
-        let mut keys: FxHashMap<Key, usize> = FxHashMap::default();
+        let mut keys: FxHashMap<Key<'e>, usize> = FxHashMap::default();
         let mut patterns: Vec<Pattern> = Vec::new();
         let mut first: Option<&FuzzyAhoCorasick> = None;
         for engine in automata {
@@ -327,7 +365,7 @@ impl<'h> SharedSearch<'h> {
                 });
             }
         }
-        let mut found: FxHashMap<Key, Vec<Found>> = FxHashMap::default();
+        let mut found = FoundByKey::default();
         // A pattern whose letters every stretch of the haystack lacks too many of matches
         // nowhere in it: it is left out of the search, and has no matches. A haystack is
         // usually like few of the patterns, so this is much of them.
@@ -349,7 +387,7 @@ impl<'h> SharedSearch<'h> {
                     *index = new;
                     true
                 } else {
-                    found.insert(key.clone(), Vec::new());
+                    found.insert(*key, Vec::new());
                     false
                 }
             });
@@ -374,7 +412,7 @@ impl<'h> SharedSearch<'h> {
                     edits: m.edits,
                 });
             }
-            found.reserve(keys.len());
+            found.0.reserve(keys.len());
             for (key, index) in keys {
                 found.insert(key, std::mem::take(&mut by_index[index]));
             }
@@ -406,7 +444,7 @@ impl<'h> SharedSearch<'h> {
         let mut matches = Vec::new();
         for (pattern_index, pattern) in automaton.patterns.iter().enumerate() {
             let (key, _) = pattern_key(automaton, pattern_index, self.profile).ok()?;
-            matches.extend(self.found.get(&key)?.iter().map(|m| FuzzyMatch {
+            matches.extend(self.found.get(key)?.iter().map(|m| FuzzyMatch {
                 insertions: m.insertions,
                 deletions: m.deletions,
                 substitutions: m.substitutions,
@@ -434,14 +472,14 @@ fn pattern_key(
     engine: &FuzzyAhoCorasick,
     index: usize,
     profile: ProfileId,
-) -> Result<(Key, Option<FuzzyLimits>), SearchError> {
+) -> Result<(Key<'_>, Option<FuzzyLimits>), SearchError> {
     let limits_of = engine.limit_profile(profile)?;
     let limits = limits_of.pattern_limits[index]
         .clone()
         .or_else(|| limits_of.limits.clone());
     let pattern = &engine.patterns[index];
     let key = (
-        pattern.pattern.clone(),
+        pattern.pattern.as_str(),
         pattern.weight.to_bits(),
         limits
             .as_ref()

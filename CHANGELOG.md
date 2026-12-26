@@ -51,6 +51,13 @@ Search results are unchanged.
   `SharedSearch` 1.14x on the workload above. The crate's benchmarks move by up to 3% either way
   between builds of the same search code: that is code placement, not work (forcing 64-byte
   alignment on both sides evens them out).
+- **Building a large automaton is about 13x faster** (20k surnames and their transliterations,
+  33k nodes: 345 ms, now 26 ms), and a small one 1.16x. The map of the trie's children was keyed
+  with the grapheme in the low half, and `FxHasher`'s low bits come from the key's low bits alone,
+  so the trie's nodes went into as many chains as it has letters. The node is in the low half
+  now; once the nodes are numbered, a child is found among its parent's, which are side by side,
+  rather than through a second copy of the map. `SharedSearch` 1.05x on the workload above,
+  which also no longer copies each pattern's text to tell patterns apart.
 
 ### Fixed
 
