@@ -196,6 +196,7 @@ impl FuzzyAhoCorasickBuilder {
             has_pattern_limits,
             node_limits: node_limits.into_boxed_slice(),
             max_edits_fast,
+            shared_keys: std::sync::OnceLock::new(),
         }
     }
 

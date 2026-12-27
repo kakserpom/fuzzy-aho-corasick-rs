@@ -54,6 +54,13 @@ same limits returns them in another order.
   pattern; it is now one table, the texts end to end in one buffer and a key hashed a word of its
   text at a time. The matches are side by side in one array, a pattern's a stretch of it, and a
   pattern that the haystack's letters rule out is no longer copied first.
+- **An automaton keeps the keys a `SharedSearch` knows its patterns by.** A key was hashed, and
+  its limits packed, for every pattern of every automaton of every shared search, and again when
+  an automaton took its matches, though the automata are the same from one search to the next.
+  Both are now worked out the first time an automaton takes part under a profile and kept with
+  it (16 bytes a pattern), and the table is made for the patterns the automata have between
+  them at once and not grown as it fills. The shared searches above take a further 1.03x less
+  time.
 - **`SharedSearch::matches_for` orders unranked matches by sorting a word a match** -- where it
   starts, where it ends, its place -- and builds each match once, in its place, where it built
   them all and merged them. With the table, the shared searches an application made and the

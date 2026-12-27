@@ -114,13 +114,13 @@ impl Searched {
         }
     }
 
-    /// The place of `key` among the entries, and whether it was put there just now.
-    fn entry(&mut self, key: Key<'_>) -> (usize, bool) {
+    /// The place of `key`, of the given hash, among the entries, and whether it was put there
+    /// just now.
+    fn entry(&mut self, key: Key<'_>, hash: u64) -> (usize, bool) {
         // Half full at most.
         if self.entries.len() * 2 >= self.slots.len() {
             self.grow();
         }
-        let hash = Self::hash(key);
         match self.place(key, hash) {
             Ok(at) => (at, false),
             Err(slot) => {
@@ -140,6 +140,11 @@ impl Searched {
         }
     }
 
+    /// How many slots keep a table of `entries` half full at most.
+    fn slots_for(entries: usize) -> usize {
+        (entries * 2 + 1).next_power_of_two().max(64)
+    }
+
     fn grow(&mut self) {
         let slots = (self.slots.len() * 2).max(64);
         self.slots = vec![0; slots];
@@ -153,12 +158,12 @@ impl Searched {
         }
     }
 
-    /// What the pattern of `key` matched; `None` if it was not searched.
-    fn get(&self, key: Key<'_>) -> Option<&[Found]> {
+    /// What the pattern of `key`, of the given hash, matched; `None` if it was not searched.
+    fn get(&self, key: Key<'_>, hash: u64) -> Option<&[Found]> {
         if self.slots.is_empty() {
             return None;
         }
-        let at = self.place(key, Self::hash(key)).ok()?;
+        let at = self.place(key, hash).ok()?;
         Some(&self.all[self.entries[at].found.clone()])
     }
 }
@@ -455,6 +460,12 @@ impl<'h> SharedSearch<'h> {
         // the profile.
         let mut met: Vec<(&'e Pattern, Option<FuzzyLimits>)> = Vec::new();
         let mut first: Option<&FuzzyAhoCorasick> = None;
+        // The table is made for as many patterns as the automata have between them, which is
+        // the most it can come to hold: growing as it filled, it was made and filled anew some
+        // five times a search.
+        let automata: Vec<&'e FuzzyAhoCorasick> = automata.into_iter().collect();
+        let most: usize = automata.iter().map(|engine| engine.patterns.len()).sum();
+        searched.slots = vec![0; Searched::slots_for(most)];
         for engine in automata {
             if engine.beam_width.is_some() || engine.auto_beam.is_some() {
                 return Err(SearchError::Unshareable(Unshareable::Beam));
@@ -472,10 +483,11 @@ impl<'h> SharedSearch<'h> {
             }
             first.get_or_insert(engine);
             let limits_of = engine.limit_profile(opts.profile)?;
-            for (index, pattern) in engine.patterns.iter().enumerate() {
-                let limits = limits_under(limits_of, index);
-                if searched.entry(key_of(pattern, limits)).1 {
-                    met.push((pattern, limits.cloned()));
+            let keys = shared_keys(engine, limits_of);
+            for (index, (pattern, &(hash, limits))) in engine.patterns.iter().zip(keys).enumerate()
+            {
+                if searched.entry(key_of(pattern, limits), hash).1 {
+                    met.push((pattern, limits_under(limits_of, index).cloned()));
                 }
             }
         }
@@ -568,9 +580,11 @@ impl<'h> SharedSearch<'h> {
         let mut gathered: Vec<(&Found, usize)> = Vec::with_capacity(64);
         let mut runs = 0usize;
         let limits_of = automaton.limit_profile(self.profile).ok()?;
-        for (pattern_index, pattern) in automaton.patterns.iter().enumerate() {
-            let key = key_of(pattern, limits_under(limits_of, pattern_index));
-            let found = self.searched.get(key)?;
+        let keys = shared_keys(automaton, limits_of);
+        for (pattern_index, (pattern, &(hash, limits))) in
+            automaton.patterns.iter().zip(keys).enumerate()
+        {
+            let found = self.searched.get(key_of(pattern, limits), hash)?;
             runs += usize::from(!found.is_empty());
             gathered.extend(found.iter().map(|m| (m, pattern_index)));
         }
@@ -623,13 +637,30 @@ fn limits_under(profile: &crate::structs::LimitProfile, index: usize) -> Option<
         .or(profile.limits.as_ref())
 }
 
-/// A pattern's [`Key`], with the limits it has under the profile searched.
-fn key_of<'p>(pattern: &'p Pattern, limits: Option<&FuzzyLimits>) -> Key<'p> {
-    (
-        pattern.pattern.as_str(),
-        pattern.weight.to_bits(),
-        packed_limits(limits),
-    )
+/// A pattern's [`Key`], with the limits it has under the profile searched, packed.
+fn key_of(pattern: &Pattern, limits: u64) -> Key<'_> {
+    (pattern.pattern.as_str(), pattern.weight.to_bits(), limits)
+}
+
+/// Per pattern of `engine`, the hash of its [`Key`] under `profile` and the limits in it. A key
+/// is looked up for every pattern of every automaton of every shared search, and the automata
+/// are the same from one search to the next: what does not depend on the haystack is worked out
+/// the first time and kept with the profile.
+fn shared_keys<'e>(
+    engine: &'e FuzzyAhoCorasick,
+    profile: &'e crate::structs::LimitProfile,
+) -> &'e [(u64, u64)] {
+    profile.shared_keys.get_or_init(|| {
+        engine
+            .patterns
+            .iter()
+            .enumerate()
+            .map(|(index, pattern)| {
+                let limits = packed_limits(limits_under(profile, index));
+                (Searched::hash(key_of(pattern, limits)), limits)
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -658,10 +689,18 @@ mod tests {
             })
             .collect();
         let mut searched = Searched::default();
-        assert!(searched.get(keys[0]).is_none());
+        assert!(searched.get(keys[0], Searched::hash(keys[0])).is_none());
         for (nth, &key) in keys.iter().enumerate() {
-            assert_eq!(searched.entry(key), (nth, true), "{key:?}");
-            assert_eq!(searched.entry(key), (nth, false), "{key:?}");
+            assert_eq!(
+                searched.entry(key, Searched::hash(key)),
+                (nth, true),
+                "{key:?}"
+            );
+            assert_eq!(
+                searched.entry(key, Searched::hash(key)),
+                (nth, false),
+                "{key:?}"
+            );
             // One match each, that says whose it is.
             searched.all.push(Found {
                 start: nth,
@@ -676,9 +715,13 @@ mod tests {
             searched.entries[nth].found = nth..nth + 1;
         }
         for (nth, &key) in keys.iter().enumerate() {
-            let found = searched.get(key).unwrap();
+            let found = searched.get(key, Searched::hash(key)).unwrap();
             assert_eq!((found.len(), found[0].start), (1, nth), "{key:?}");
-            assert_eq!(searched.entry(key), (nth, false), "{key:?}");
+            assert_eq!(
+                searched.entry(key, Searched::hash(key)),
+                (nth, false),
+                "{key:?}"
+            );
         }
         for (text, weight, limits) in [
             ("", 1.0f32, u64::MAX),
@@ -687,10 +730,8 @@ mod tests {
             ("xy1", 1.0, 8),
             ("xyxyxyxyxyxyxyxyxyxy9", 1.0, u64::MAX),
         ] {
-            assert!(
-                searched.get((text, weight.to_bits(), limits)).is_none(),
-                "{text:?}"
-            );
+            let key = (text, weight.to_bits(), limits);
+            assert!(searched.get(key, Searched::hash(key)).is_none(), "{text:?}");
         }
     }
 
@@ -813,6 +854,45 @@ mod tests {
         }
         assert_eq!(shared.matches_for(&strict).unwrap().len(), 1);
         assert!(shared.matches_for(&loose).unwrap().len() > 1);
+    }
+
+    /// An automaton's keys are kept from one shared search to the next, a profile's apart from
+    /// another's. Two automata have a text between them, under the same limits in one profile
+    /// and not in the other: searched under the one, the other, and the first again, each
+    /// takes what its own search finds -- one pattern where the limits are the same, two where
+    /// they are not.
+    #[test]
+    fn the_keys_kept_are_a_profiles_own() {
+        let build = |texts: &[&str], second: Option<FuzzyLimits>| {
+            let mut builder = Builder::new();
+            let profile = builder.profile(move |_| second.clone());
+            (builder.build(texts.iter().copied()), profile)
+        };
+        let (loose, profile) = build(&["ivanov", "petr"], Some(FuzzyLimits::new().edits(2)));
+        let (exact, _) = build(&["ivanov"], None);
+        let haystack = "ivanof pter ivanov";
+        let mut found = Vec::new();
+        for profile in [ProfileId::DEFAULT, profile, ProfileId::DEFAULT, profile] {
+            let opts = SearchOptions::new()
+                .threshold(0.5)
+                .sorted()
+                .profile(profile);
+            let shared = SharedSearch::new([&loose, &exact], haystack, &opts).unwrap();
+            for engine in [&loose, &exact] {
+                let own = engine.search(haystack, &opts).unwrap();
+                let taken = shared.matches_for(engine).unwrap();
+                assert_eq!(
+                    own.iter().collect::<Vec<_>>(),
+                    taken.iter().collect::<Vec<_>>(),
+                    "{profile:?}"
+                );
+                found.push(own.len());
+            }
+        }
+        // Alike under the default profile, apart under the other, or this proved nothing.
+        assert_eq!(found[0], found[1], "{found:?}");
+        assert!(found[2] > found[3], "{found:?}");
+        assert_eq!(found[..4], found[4..]);
     }
 
     /// A pattern the letters of the haystack rule out has no match in it by its own search —

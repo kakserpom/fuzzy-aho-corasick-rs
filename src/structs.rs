@@ -945,6 +945,10 @@ pub(crate) struct LimitProfile {
     /// constraints or per-pattern limits exist, so the full `within_limits_*` machinery is still
     /// required; `0` means exact-only.
     pub(crate) max_edits_fast: u8,
+    /// Per pattern, what a [`SharedSearch`](crate::SharedSearch) knows it by beside its text
+    /// and weight: the hash of its key and its limits under this profile as one word. Made the
+    /// first time the automaton takes part in one under the profile.
+    pub(crate) shared_keys: std::sync::OnceLock<Box<[(u64, u64)]>>,
 }
 
 /// The trie as the completion bound's table is filled from it: per node, what the fill reads of it,
