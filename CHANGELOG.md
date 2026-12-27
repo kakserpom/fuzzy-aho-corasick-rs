@@ -157,7 +157,8 @@ same limits returns them in another order.
   completion bound is not used and a state is held to its ceiling only when it is expanded --
   under `auto_beam` from the first state, not once its budget is spent -- so a search that never
   needed a cap takes longer with one: four times as long in the crate's benchmark of six
-  patterns under four edits. The page said such searches were unaffected.
+  patterns under four edits. The page said such searches were unaffected, and so did the
+  README, which now says the same as the page.
 - The book says that a thread keeps the buffers of its searches, that limits alike on every
   pattern are the builder's, and that the order of an unordered result is not specified.
 
