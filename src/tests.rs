@@ -3259,3 +3259,154 @@ fn a_text_of_many_kinds_of_grapheme_is_searched_as_any() {
         }
     }
 }
+
+/// A window the bound's table has no match start in is not entered: the root is not queued for
+/// it to be taken and dropped. What is found is what the search finds with every window
+/// entered -- each pattern where it is, with the edits it takes.
+#[test]
+fn a_window_no_match_starts_in_is_not_entered() {
+    use crate::search::{BOUND_FILLS, BOUND_WINDOWS_SKIPPED};
+    let engine = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(2))
+        .build(["greetings", "worlds"]);
+    let text = "zzzz greeings zzzz wxrlds zzzz";
+    BOUND_FILLS.with(|fills| fills.set(0));
+    BOUND_WINDOWS_SKIPPED.with(|skipped| skipped.set(0));
+    let found = engine
+        .search(text, &SearchOptions::new().threshold(0.6))
+        .unwrap();
+    let skipped = BOUND_WINDOWS_SKIPPED.with(std::cell::Cell::get);
+    assert!(BOUND_FILLS.with(std::cell::Cell::get) > 0, "no table");
+    // Most of them: no match starts among the `z`s. And not all: two do start.
+    assert!(
+        (text.len() as u64 / 2..text.len() as u64 - 1).contains(&skipped),
+        "{skipped} of {} windows not entered",
+        text.len()
+    );
+    for (pattern, written) in [("greetings", "greeings"), ("worlds", "wxrlds")] {
+        let at = text.find(written).unwrap();
+        assert!(
+            found.iter().any(|m| m.pattern.pattern == pattern
+                && m.start == at
+                && m.end == at + written.len()
+                && m.edits == 1),
+            "{pattern:?}: {:?}",
+            found
+                .iter()
+                .map(|m| (&m.pattern.pattern, m.start, m.end, m.edits))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The states of a window are looked up among those seen once it has queued more than a few
+/// (`DEDUP_FROM_QUEUED`): a text of one letter over, where every state is met again and again,
+/// is still searched in the states it has and not in the ways to them -- and every place the
+/// pattern is, is found.
+#[test]
+fn a_window_of_many_states_drops_those_seen_before() {
+    use crate::search::STATES_SEEN_BEFORE;
+    let engine = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(4))
+        .build(["aaaaaaaaaa"]);
+    let text = "a".repeat(60);
+    STATES_SEEN_BEFORE.with(|seen| seen.set(0));
+    let found = engine
+        .search(&text, &SearchOptions::new().threshold(0.6))
+        .unwrap();
+    assert!(
+        STATES_SEEN_BEFORE.with(std::cell::Cell::get) > 1000,
+        "next to no state was dropped as seen before"
+    );
+    for start in 0..=50 {
+        assert!(
+            found
+                .iter()
+                .any(|m| m.start == start && m.end == start + 10 && m.edits == 0),
+            "the pattern at {start}"
+        );
+    }
+}
+
+/// A table with a row for every node has its letters worked out the plain way for a text of a
+/// few graphemes, and by the text's kinds of grapheme for a longer one (`FILL_DIRECT_GRAPHEMES`):
+/// either way each pattern is found where it is, with the edits it takes.
+#[test]
+fn the_letters_of_a_full_table_are_worked_out_either_way() {
+    use crate::search::{BOUND_DIRECT, BOUND_FILLS, BOUND_SPARSE};
+    let engine = FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(3))
+        .build(["hello", "world", "help"]);
+    for (text, direct) in [
+        ("helo wxrld", true),
+        ("and so we say helo to the whole wxrld and hlp", false),
+    ] {
+        BOUND_FILLS.with(|fills| fills.set(0));
+        BOUND_SPARSE.with(|sparse| sparse.set(0));
+        BOUND_DIRECT.with(|direct| direct.set(0));
+        let found = engine
+            .search(text, &SearchOptions::new().threshold(0.6))
+            .unwrap();
+        assert!(
+            BOUND_FILLS.with(std::cell::Cell::get) > 0,
+            "no table for {text:?}"
+        );
+        assert_eq!(
+            BOUND_SPARSE.with(std::cell::Cell::get),
+            0,
+            "a table of few rows"
+        );
+        assert_eq!(
+            BOUND_DIRECT.with(std::cell::Cell::get) > 0,
+            direct,
+            "the way the letters of {text:?} were worked out"
+        );
+        for (pattern, written) in [("hello", "helo"), ("world", "wxrld")] {
+            let at = text.find(written).unwrap();
+            assert!(
+                found.iter().any(|m| m.pattern.pattern == pattern
+                    && m.start == at
+                    && m.end == at + written.len()
+                    && m.edits == 1),
+                "{pattern:?} in {text:?}: {:?}",
+                found
+                    .iter()
+                    .map(|m| (&m.pattern.pattern, m.start, m.end, m.edits))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// Under a beam every state taken is looked up among those seen, however few its window has
+/// queued: a beam chooses among the states queued, and an automatic one counts them, so they
+/// are to be what they were. With no beam the states of a window this small are not looked
+/// up (`DEDUP_FROM_QUEUED`) -- and each way the pattern is found where it is.
+#[test]
+fn under_a_beam_the_states_of_a_small_window_are_looked_up() {
+    use crate::search::STATES_SEEN_BEFORE;
+    let seen_before = |beamed: fn(FuzzyAhoCorasickBuilder) -> FuzzyAhoCorasickBuilder| {
+        let engine = beamed(FuzzyAhoCorasickBuilder::new().fuzzy(FuzzyLimits::new().edits(2)))
+            .build(["abc"]);
+        STATES_SEEN_BEFORE.with(|seen| seen.set(0));
+        let found = engine
+            .search("abc", &SearchOptions::new().threshold(0.5))
+            .unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|m| m.start == 0 && m.end == 3 && m.edits == 0),
+            "the pattern is not found"
+        );
+        STATES_SEEN_BEFORE.with(std::cell::Cell::get)
+    };
+    assert_eq!(seen_before(|builder| builder), 0, "looked up with no beam");
+    assert!(
+        seen_before(|builder| builder.beam_width(1000)) > 0,
+        "not looked up under a beam"
+    );
+    assert!(
+        seen_before(|builder| builder.auto_beam(1_000_000, 1000)) > 0,
+        "not looked up under a beam that may come"
+    );
+}

@@ -83,9 +83,40 @@ same limits returns them in another order.
   the text; the costs are worked out for the letters into the children of the rows filled,
   once for each distinct grapheme of the text -- a name has a dozen, a page a few dozen --
   and laid out by position; and what a fill works in is kept by the thread from one fill to
-  the next. Four patterns under two edits are searched 1.3x faster, a small automaton under
-  strict limits 1.1x, a text of a thousand letters 1.1x; an automaton whose table has a row
-  for every node, 1% slower.
+  the next. A table with a row for every node, of a text of up to 32 graphemes -- which has
+  about as many kinds of them as graphemes -- has its letters worked out as before, a letter
+  at a time over the text. Four patterns under two edits are searched 1.3x faster, a small
+  automaton under strict limits 1.1x, a text of a thousand letters 1.1x.
+- **A search that cannot have the bound's table is made by code that knows of none.** Whether
+  a search can have the table -- no beam, a longest pattern that tolerates two missing
+  letters, limits that leave it something to drop -- is now told before the search is
+  entered, and one that cannot is made by its own copy of the search, compiled without the
+  table. What the table's side has grown by since 0.8.5 was weighing on the searches that
+  never fill one: a twentieth more instructions for two patterns at a high threshold, and a
+  loop laid out the worse for it. That search now takes 8% fewer instructions than in 0.8.5.
+- **A window no match can start in is not entered.** The table tells it of the root as of any
+  state; the root was queued, taken, looked up among the states seen and dropped by it, which
+  under a few edits is all there is to most windows -- 24 of the 26 of a name searched for
+  four patterns.
+- **The states of a small window are not looked up among those seen.** A window that has
+  queued no more than 16 states has next to none that repeat -- ten of the 450 a search of
+  two patterns in seventy letters takes -- and the lookup was a sixth of such a search. A
+  state taken before that and met again is expanded again, once. Not under a beam, set or
+  automatic, which chooses among the states queued and counts them: there every state is
+  looked up as before.
+- **What a search works in is kept by the thread.** Its queue, the table of the states it
+  has seen and the text laid out a `char` a grapheme were asked of the allocator for every
+  search and handed back, the table cleared each time: a tenth of a search of a few patterns
+  in a line. A thread now keeps them from one search to the next, up to a tenth of a megabyte
+  each. One automaton a record, searched in a name, takes 1.1-1.15x less time for it, and in
+  a word of it 1.1-1.2x less. (A search made as its thread ends, from the destructor of
+  something else the thread kept, has nothing kept for it and is made all the same.)
+- **The search is compiled once, in this crate.** The function every search goes through was
+  marked `#[inline]`, so each crate that calls `search` compiled the whole search again for
+  itself -- some forty copies of its loop, one for each kind of limits -- beside the copy
+  here. It no longer is: a program that searches is 400 KiB smaller for it -- smaller than
+  with 0.8.5, for all the copies of the search added since -- and runs the same code
+  whoever calls.
 - **A table of few rows waits for a window that is heavy.** Under loose per-type limits it was
   filled before the first state whatever the text, by passes over the nodes within reach:
   20,000 surnames took a third of a millisecond to search one letter in, for the three hundred

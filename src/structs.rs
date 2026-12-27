@@ -964,8 +964,8 @@ pub(crate) struct LimitProfile {
     /// required; `0` means exact-only.
     pub(crate) max_edits_fast: u8,
     /// How many of the nodes are no deeper than the edits the patterns through them allow in
-    /// all, where patterns carry limits of their own (`0` where none does: [`FillPlan::within`]
-    /// tells it then). A state gets to each of those whatever the text, by deleting its way
+    /// all, where patterns carry limits of their own and the automaton is of the size that is
+    /// told by it (`0` otherwise: [`FillPlan::within`] tells it then). A state gets to each of those whatever the text, by deleting its way
     /// there: what tells the nodes a state can be at is worth its passes where they are few.
     pub(crate) within_limit: u32,
     /// Per pattern, what a [`SharedSearch`](crate::SharedSearch) knows it by beside its text

@@ -228,6 +228,16 @@ thread_local! {
     pub(crate) static BOUND_FILLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many of the tables filled were of the rows a state can be at only.
     pub(crate) static BOUND_SPARSE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many windows this thread's searches have not entered, the table having no match
+    /// start in them.
+    pub(crate) static BOUND_WINDOWS_SKIPPED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// How many of the tables filled had their letters worked out the plain way (see
+    /// `FILL_DIRECT_GRAPHEMES`).
+    pub(crate) static BOUND_DIRECT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many states this thread's searches have dropped as seen before.
+    pub(crate) static STATES_SEEN_BEFORE: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     /// How many queued states this thread's searches have dropped by a table filled in the
     /// middle of a window.
     pub(crate) static BOUND_SIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -325,6 +335,106 @@ macro_rules! trace {
     ($($arg:tt)*) => {};
 }
 
+/// What a search works in and returns nothing of -- its queue, the states it has seen, the text
+/// laid out a `char` a grapheme -- kept by the thread from one search to the next. A search of
+/// a few patterns in a line is under a microsecond, and to ask the allocator for each of these
+/// and hand it back, the table cleared, was a tenth of that. Up to [`SEARCH_SCRATCH_KEPT`].
+#[derive(Default)]
+struct SearchScratch {
+    queue: Vec<State>,
+    visited: Option<DedupTable>,
+    text_chars: Vec<char>,
+}
+
+impl SearchScratch {
+    /// What the thread has kept -- nothing, for the first search of a thread, for a search made
+    /// in the middle of another, and for one made as the thread ends, from the destructor of
+    /// something else it kept, when this is gone already.
+    fn kept() -> Self {
+        SEARCH_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .unwrap_or_default()
+    }
+
+    /// Hands what a search worked in back to the thread -- but not what a long text or a heavy
+    /// window made large.
+    fn keep(mut self) {
+        if self.queue.capacity() > SEARCH_SCRATCH_KEPT {
+            self.queue = Vec::new();
+        }
+        if self
+            .visited
+            .as_ref()
+            .is_some_and(|table| table.slots.len() > SEARCH_SCRATCH_KEPT)
+        {
+            self.visited = None;
+        }
+        if self.text_chars.capacity() > 4 * SEARCH_SCRATCH_KEPT {
+            self.text_chars = Vec::new();
+        }
+        // (A thread that is ending keeps nothing more: see `kept`.)
+        let _ = SEARCH_SCRATCH.try_with(|kept| kept.set(self));
+    }
+}
+
+/// The most states of a queue and slots of a table of states seen that a thread keeps between
+/// searches (a tenth of a megabyte each), and a quarter of the graphemes of a text.
+const SEARCH_SCRATCH_KEPT: usize = 1 << 12;
+
+thread_local! {
+    static SEARCH_SCRATCH: std::cell::Cell<SearchScratch> = const {
+        std::cell::Cell::new(SearchScratch {
+            queue: Vec::new(),
+            visited: None,
+            text_chars: Vec::new(),
+        })
+    };
+}
+
+/// The states a window has queued before those taken from it are looked up among the states
+/// seen (and put among them). A window of a handful of states has next to none that repeat --
+/// ten of the 450 a search of two patterns in seventy letters takes -- and the lookup was a
+/// sixth of such a search. The states taken before that are not among those seen: one of
+/// them met again is expanded again, once, and what it queues is then found there.
+///
+/// Not under a beam, where every state is looked up as it was: a beam chooses among the
+/// states queued, and an automatic one counts them, so what a state expanded again would
+/// queue again would be theirs to choose from and to count, and the matches of such a search
+/// are to be what they were.
+const DEDUP_FROM_QUEUED: usize = 16;
+
+/// How a search is to have the completion bound's table, where it can: what
+/// `search_unsorted_impl` reads of that, worked out before it is entered
+/// ([`FuzzyAhoCorasick::bound_plan`]) -- a search that has none is entered by code that knows
+/// of no table.
+#[derive(Clone, Copy)]
+struct BoundPlan {
+    /// The cells of a table with a row for every node.
+    cells: usize,
+    /// The positions a table may cover, and how far short of its end it stops serving.
+    span: usize,
+    margin: usize,
+    /// Whether the limits leave the table much to drop.
+    worth: bool,
+    /// Whether the rows no state can be at are left out of it (`reachable`).
+    few_rows: bool,
+    /// Whether it is filled before the first window, and not once the search has shown it to
+    /// pay.
+    at_once: bool,
+}
+
+impl BoundPlan {
+    /// In the place of a plan, for the code that has none.
+    const NONE: Self = Self {
+        cells: 0,
+        span: 0,
+        margin: usize::MAX,
+        worth: false,
+        few_rows: false,
+        at_once: false,
+    };
+}
+
 /// The completion bound of a search: see [`FuzzyAhoCorasick::completion_bound`].
 struct CompletionBound {
     /// Rows of `columns`, one per position of the text (its length included): in a node's
@@ -343,6 +453,24 @@ struct CompletionBound {
     /// The window from which the table no longer serves, and is to be filled again from there:
     /// one of a long text covers a stretch of it (see `BOUND_MAX_CELLS`).
     until: usize,
+}
+
+impl CompletionBound {
+    /// Whether a state at `node` that has spent `penalties`, with the text consumed up to `j`,
+    /// can still complete a match: the search's own test of a state (`affordable!` there), for
+    /// the one it asks of before a window.
+    fn affords(&self, node: usize, penalties: f32, j: usize) -> bool {
+        // Past the table's last position nothing is known, and all goes.
+        let column = j.wrapping_sub(self.from);
+        column >= self.columns || {
+            let row = if self.row_of.is_empty() {
+                self.top - node * self.columns
+            } else {
+                self.row_of[node] as usize
+            };
+            penalties <= self.slack[row + column] + BOUND_SLACK
+        }
+    }
 }
 
 impl FuzzyAhoCorasick {
@@ -420,8 +548,11 @@ impl FuzzyAhoCorasick {
         );
         // Two, three and four insertions.
         let insertions = [insertion * 2.0, insertion * 3.0, insertion * 4.0];
-        // (What a fill works in is kept from one to the next: see `FillScratch`.)
-        let mut scratch = FILL_SCRATCH.with(std::cell::Cell::take);
+        // (What a fill works in is kept from one to the next: see `FillScratch`. Nothing is,
+        // for a search made as its thread ends: see `SearchScratch::kept`.)
+        let mut scratch = FILL_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .unwrap_or_default();
         let FillScratch {
             found,
             found_from,
@@ -433,91 +564,124 @@ impl FuzzyAhoCorasick {
             letter_of_kind,
             of_kind,
         } = &mut scratch;
-        // The distinct graphemes of the text, numbered as they are met, and which each position
-        // has: a text has few beside its length (a name a dozen, a page three), and what a
-        // letter of the automaton is to a grapheme is then worked out once for each.
-        kinds.clear();
-        kind_at.clear();
-        kind_slots.clear();
-        kind_slots.resize(64, 0);
-        for &ch in text_chars {
-            // Half full at most: a slot holds one more than a kind's number, or `0`.
-            if kinds.len() * 2 >= kind_slots.len() {
-                let longer = kind_slots.len() * 2;
-                kind_slots.clear();
-                kind_slots.resize(longer, 0);
-                for (kind, &ch) in kinds.iter().enumerate() {
-                    let mut slot = kind_slot(ch, longer);
-                    while kind_slots[slot] != 0 {
-                        slot = (slot + 1) & (longer - 1);
-                    }
-                    kind_slots[slot] = kind as u32 + 1;
+        // Whether the rows no state can be at are told and left out (`reachable`): not of a table
+        // stopped short of the text's end, which takes all the nodes -- at its last position a
+        // node stands for what its children afford past it.
+        let rows_few = !cut_short && shallow(plan, profile).is_some();
+        // A table with a row for every node, of a text of a few graphemes: every letter is
+        // wanted, and a text that short has as many kinds of grapheme as graphemes, so there
+        // is nothing to gain by either and each has its cost to lose -- a letter's positions
+        // and what it costs at each are then worked out in one go over the text for it.
+        let direct = !rows_few && len <= FILL_DIRECT_GRAPHEMES;
+        if direct {
+            #[cfg(test)]
+            BOUND_DIRECT.with(|direct| direct.set(direct.get() + 1));
+            found.clear();
+            found_from.clear();
+            taken.clear();
+            taken.resize(letters.len() * columns, 0.0);
+            for (row, &letter) in taken.chunks_exact_mut(columns).zip(letters.iter()) {
+                found_from.push(found.len() as u32);
+                for (j, (cost, &ch)) in row.iter_mut().zip(text_chars).enumerate() {
+                    *cost = if letter == ch {
+                        found.push(j as u32);
+                        0.0
+                    } else {
+                        let similarity = similarity_of(self.similarity, letter, ch);
+                        if similarity < self.min_symbol_similarity {
+                            f32::INFINITY
+                        } else {
+                            self.penalties.substitution * (1.0 - similarity) * BOUND_COST_MARGIN
+                        }
+                    };
                 }
             }
-            let mask = kind_slots.len() - 1;
-            let mut slot = kind_slot(ch, kind_slots.len());
-            let kind = loop {
-                match kind_slots[slot] {
-                    0 => {
-                        kinds.push(ch);
-                        kind_slots[slot] = kinds.len() as u32;
-                        break kinds.len() as u32 - 1;
+            found_from.push(found.len() as u32);
+        } else {
+            // The distinct graphemes of the text, numbered as they are met, and which each position
+            // has: a text has few beside its length (a name a dozen, a page three), and what a
+            // letter of the automaton is to a grapheme is then worked out once for each.
+            kinds.clear();
+            kind_at.clear();
+            kind_slots.clear();
+            kind_slots.resize(64, 0);
+            for &ch in text_chars {
+                // Half full at most: a slot holds one more than a kind's number, or `0`.
+                if kinds.len() * 2 >= kind_slots.len() {
+                    let longer = kind_slots.len() * 2;
+                    kind_slots.clear();
+                    kind_slots.resize(longer, 0);
+                    for (kind, &ch) in kinds.iter().enumerate() {
+                        let mut slot = kind_slot(ch, longer);
+                        while kind_slots[slot] != 0 {
+                            slot = (slot + 1) & (longer - 1);
+                        }
+                        kind_slots[slot] = kind as u32 + 1;
                     }
-                    held if kinds[held as usize - 1] == ch => break held - 1,
-                    _ => slot = (slot + 1) & mask,
                 }
-            };
-            kind_at.push(kind);
-        }
-        // Which letter of the automaton each is, if any: by its code if it has one below 128,
-        // among the letters if not.
-        let mut by_code = [u32::MAX; 128];
-        for (letter, &ch) in letters.iter().enumerate() {
-            if let Some(slot) = by_code.get_mut(ch as usize) {
-                *slot = letter as u32;
+                let mask = kind_slots.len() - 1;
+                let mut slot = kind_slot(ch, kind_slots.len());
+                let kind = loop {
+                    match kind_slots[slot] {
+                        0 => {
+                            kinds.push(ch);
+                            kind_slots[slot] = kinds.len() as u32;
+                            break kinds.len() as u32 - 1;
+                        }
+                        held if kinds[held as usize - 1] == ch => break held - 1,
+                        _ => slot = (slot + 1) & mask,
+                    }
+                };
+                kind_at.push(kind);
             }
-        }
-        letter_of_kind.clear();
-        letter_of_kind.extend(kinds.iter().map(|&ch| {
-            match by_code.get(ch as usize) {
-                Some(&letter) => letter,
-                None => letters
-                    .iter()
-                    .position(|&letter| letter == ch)
-                    .map_or(u32::MAX, |letter| letter as u32),
+            // Which letter of the automaton each is, if any: by its code if it has one below 128,
+            // among the letters if not.
+            let mut by_code = [u32::MAX; 128];
+            for (letter, &ch) in letters.iter().enumerate() {
+                if let Some(slot) = by_code.get_mut(ch as usize) {
+                    *slot = letter as u32;
+                }
             }
-        }));
-        // Where the text has each letter, a letter's positions together and in order. First
-        // how many of each, a letter's count where the next letter's positions will start;
-        // then, from the text's end, each position before the last put for its letter.
-        found_from.clear();
-        found_from.resize(letters.len() + 1, 0);
-        for &kind in kind_at.iter() {
-            if let Some(count) = found_from.get_mut(letter_of_kind[kind as usize] as usize) {
-                *count += 1;
+            letter_of_kind.clear();
+            letter_of_kind.extend(kinds.iter().map(|&ch| {
+                match by_code.get(ch as usize) {
+                    Some(&letter) => letter,
+                    None => letters
+                        .iter()
+                        .position(|&letter| letter == ch)
+                        .map_or(u32::MAX, |letter| letter as u32),
+                }
+            }));
+            // Where the text has each letter, a letter's positions together and in order. First
+            // how many of each, a letter's count where the next letter's positions will start;
+            // then, from the text's end, each position before the last put for its letter.
+            found_from.clear();
+            found_from.resize(letters.len() + 1, 0);
+            for &kind in kind_at.iter() {
+                if let Some(count) = found_from.get_mut(letter_of_kind[kind as usize] as usize) {
+                    *count += 1;
+                }
             }
-        }
-        let mut in_all = 0;
-        for end in found_from.iter_mut() {
-            in_all += *end;
-            *end = in_all;
-        }
-        found.clear();
-        found.resize(in_all as usize, 0);
-        for (j, &kind) in kind_at.iter().enumerate().rev() {
-            if let Some(start) = found_from.get_mut(letter_of_kind[kind as usize] as usize) {
-                *start -= 1;
-                found[*start as usize] = j as u32;
+            let mut in_all = 0;
+            for end in found_from.iter_mut() {
+                in_all += *end;
+                *end = in_all;
+            }
+            found.clear();
+            found.resize(in_all as usize, 0);
+            for (j, &kind) in kind_at.iter().enumerate().rev() {
+                if let Some(start) = found_from.get_mut(letter_of_kind[kind as usize] as usize) {
+                    *start -= 1;
+                    found[*start as usize] = j as u32;
+                }
             }
         }
         let (found, found_from) = (&*found, &*found_from);
-        // The nodes a state within the edit limits can be at, where that is told cheaply. A
-        // table stopped short of the text's end takes all of them: at its last position a node
-        // stands for what its children afford past it.
-        let reached = if cut_short {
-            None
-        } else {
+        // The nodes a state within the edit limits can be at, where that is told cheaply.
+        let reached = if rows_few {
             reachable(plan, found, found_from, len, profile)
+        } else {
+            None
         };
         // Those have a row each, the others share one that affords nothing: no state completes
         // a match from them. A child's row comes before its parent's, and that one first of
@@ -540,62 +704,65 @@ impl FuzzyAhoCorasick {
         // (infinity where the two are too unlike to be substituted): for the letters into the
         // children of the nodes whose rows are filled, which of a table of few rows are few.
         // It was as much to work out for every letter as all the rows of a small automaton.
-        taken.clear();
-        taken.resize(letters.len() * columns, 0.0);
-        let mut cost_of = |letter: char, row: &mut [f32]| {
-            let apart = |similarity: f32| {
-                if similarity < self.min_symbol_similarity {
-                    f32::INFINITY
+        if !direct {
+            taken.clear();
+            taken.resize(letters.len() * columns, 0.0);
+            let mut cost_of = |letter: char, row: &mut [f32]| {
+                let apart = |similarity: f32| {
+                    if similarity < self.min_symbol_similarity {
+                        f32::INFINITY
+                    } else {
+                        self.penalties.substitution * (1.0 - similarity) * BOUND_COST_MARGIN
+                    }
+                };
+                // To each kind of grapheme the text has, then to each position by its kind. (A row
+                // of the similarities at a time where the letter has one: the lookup is a load.)
+                of_kind.clear();
+                if let Some(similarities) = self.similarity.of_ascii(letter) {
+                    of_kind.extend(kinds.iter().map(|&ch| {
+                        let similarity = match similarities.get(ch as usize) {
+                            Some(&similarity) => similarity,
+                            None => similarity_of(self.similarity, letter, ch),
+                        };
+                        if letter == ch { 0.0 } else { apart(similarity) }
+                    }));
                 } else {
-                    self.penalties.substitution * (1.0 - similarity) * BOUND_COST_MARGIN
+                    of_kind.extend(kinds.iter().map(|&ch| {
+                        if letter == ch {
+                            0.0
+                        } else {
+                            apart(similarity_of(self.similarity, letter, ch))
+                        }
+                    }));
+                }
+                for (cost, &kind) in row.iter_mut().zip(kind_at.iter()) {
+                    *cost = of_kind[kind as usize];
                 }
             };
-            // To each kind of grapheme the text has, then to each position by its kind. (A row
-            // of the similarities at a time where the letter has one: the lookup is a load.)
-            of_kind.clear();
-            if let Some(similarities) = self.similarity.of_ascii(letter) {
-                of_kind.extend(kinds.iter().map(|&ch| {
-                    let similarity = match similarities.get(ch as usize) {
-                        Some(&similarity) => similarity,
-                        None => similarity_of(self.similarity, letter, ch),
-                    };
-                    if letter == ch { 0.0 } else { apart(similarity) }
-                }));
-            } else {
-                of_kind.extend(kinds.iter().map(|&ch| {
-                    if letter == ch {
-                        0.0
-                    } else {
-                        apart(similarity_of(self.similarity, letter, ch))
+            match &reached {
+                Some(reached) => {
+                    wanted.clear();
+                    wanted.resize(letters.len(), false);
+                    for &node in reached {
+                        let node = node as usize;
+                        for child in plan.nodes[node].first_child..plan.nodes[node + 1].first_child
+                        {
+                            wanted[plan.nodes[child as usize].letter as usize] = true;
+                        }
                     }
-                }));
-            }
-            for (cost, &kind) in row.iter_mut().zip(kind_at.iter()) {
-                *cost = of_kind[kind as usize];
-            }
-        };
-        match &reached {
-            Some(reached) => {
-                wanted.clear();
-                wanted.resize(letters.len(), false);
-                for &node in reached {
-                    let node = node as usize;
-                    for child in plan.nodes[node].first_child..plan.nodes[node + 1].first_child {
-                        wanted[plan.nodes[child as usize].letter as usize] = true;
+                    for ((row, &letter), _) in taken
+                        .chunks_exact_mut(columns)
+                        .zip(letters.iter())
+                        .zip(wanted.iter())
+                        .filter(|&(_, &wanted)| wanted)
+                    {
+                        cost_of(letter, row);
                     }
                 }
-                for ((row, &letter), _) in taken
-                    .chunks_exact_mut(columns)
-                    .zip(letters.iter())
-                    .zip(wanted.iter())
-                    .filter(|&(_, &wanted)| wanted)
-                {
-                    cost_of(letter, row);
-                }
-            }
-            None => {
-                for (row, &letter) in taken.chunks_exact_mut(columns).zip(letters.iter()) {
-                    cost_of(letter, row);
+                None => {
+                    for (row, &letter) in taken.chunks_exact_mut(columns).zip(letters.iter()) {
+                        cost_of(letter, row);
+                    }
                 }
             }
         }
@@ -704,7 +871,7 @@ impl FuzzyAhoCorasick {
         if scratch.taken.capacity() <= FILL_SCRATCH_KEPT
             && scratch.kind_at.capacity() <= FILL_SCRATCH_KEPT
         {
-            FILL_SCRATCH.with(|kept| kept.set(scratch));
+            let _ = FILL_SCRATCH.try_with(|kept| kept.set(scratch));
         }
         Some(CompletionBound {
             slack,
@@ -748,6 +915,12 @@ fn kind_slot(ch: char, slots: usize) -> usize {
     ((ch as u32).wrapping_mul(0x9E37_79B1) >> (u32::BITS - slots.trailing_zeros())) as usize
 }
 
+/// The longest text whose letters a fill of a table with a row for every node works out the
+/// plain way, a letter at a time over the text. By its kinds of grapheme a text of nine was a
+/// third dearer to lay out for a small automaton, and one of twenty-seven still a few
+/// instructions in a hundred of the whole search; one of fifty-six as many cheaper.
+const FILL_DIRECT_GRAPHEMES: usize = 32;
+
 /// The longest a list of [`FillScratch`] is kept at, in what it holds: a quarter of a megabyte
 /// of costs, some thirty letters of an automaton at two thousand positions of a text.
 const FILL_SCRATCH_KEPT: usize = 1 << 16;
@@ -780,7 +953,7 @@ const REACH_SMALL_NODES: usize = 512;
 /// seventh of 20,000 by the one, two thirds and a half by the other; and with the table of
 /// what is left such a dictionary is searched 1.3-1.6x faster. A smaller automaton, which the
 /// passes cost as much as they save, is told as before.
-const REACH_OWN_LIMITS_NODES: usize = 1024;
+pub(crate) const REACH_OWN_LIMITS_NODES: usize = 1024;
 
 /// The most edits [`reachable`] follows a state for.
 const REACH_MOST_EDITS: usize = crate::structs::FillPlan::DEPTHS - 1;
@@ -1373,10 +1546,7 @@ impl DedupTable {
     /// A table sized for `expected` states per window. `expected == 0` builds a table that is never
     /// used (the exact search, which needs no dedup at all).
     fn new(expected: usize) -> Self {
-        let slots = expected
-            .max(8)
-            .checked_next_power_of_two()
-            .unwrap_or(1 << 20);
+        let slots = Self::slots_for(expected);
         Self {
             slots: Self::empty_slots(slots),
             mask: slots - 1,
@@ -1385,13 +1555,23 @@ impl DedupTable {
         }
     }
 
+    /// The slots of a table made for `expected` states per window.
+    fn slots_for(expected: usize) -> usize {
+        expected
+            .max(8)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 20)
+    }
+
     /// Discard every entry, in constant time, by advancing the window generation.
     fn next_window(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             // Wrapped past `u32::MAX`: the stamps can no longer distinguish old slots from
-            // empty ones, so wipe them. Unreachable in practice (a search is bounded by the
-            // haystack's grapheme count), but cheap to keep correct.
+            // empty ones, so wipe them. A thread keeps its table from one search to the next
+            // (see `SearchScratch`), so this does come, to a thread that has searched four
+            // billion windows: once in some minutes of nothing but small searches, and a
+            // table of no more than `SEARCH_SCRATCH_KEPT` slots to wipe.
             self.slots.iter_mut().for_each(|s| s.epoch = 0);
             self.epoch = 1;
         }
@@ -1633,7 +1813,6 @@ impl FuzzyAhoCorasick {
     /// # Errors
     /// Returns [`SearchError::HaystackTooLarge`] if `haystack` has more than `u32::MAX` grapheme
     /// clusters — see [`search`](Self::search).
-    #[inline]
     pub(crate) fn search_raw<'a>(
         &'a self,
         haystack: &'a str,
@@ -1676,112 +1855,21 @@ impl FuzzyAhoCorasick {
                     graphemes: g.gs_len(),
                 });
             }
-            let text_chars: Vec<char> = (0..g.gs_len()).map(|i| g.gs_first_char(i)).collect();
-            if self.mappings.is_empty() {
-                match profile.max_edits_fast {
-                    1 => self.search_unsorted_impl::<false, true, 1, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    2 => self.search_unsorted_impl::<false, false, 2, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    3 => self.search_unsorted_impl::<false, false, 3, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    4 => self.search_unsorted_impl::<false, false, 4, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    5 => self.search_unsorted_impl::<false, false, 5, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    6 => self.search_unsorted_impl::<false, false, 6, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    _ => self.search_unsorted_impl::<false, false, 255, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                }
-            } else {
-                match profile.max_edits_fast {
-                    1 => self.search_unsorted_impl::<true, true, 1, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    2 => self.search_unsorted_impl::<true, false, 2, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    3 => self.search_unsorted_impl::<true, false, 3, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    4 => self.search_unsorted_impl::<true, false, 4, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    5 => self.search_unsorted_impl::<true, false, 5, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    6 => self.search_unsorted_impl::<true, false, 6, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    _ => self.search_unsorted_impl::<true, false, 255, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                }
-            }
+            let mut scratch = SearchScratch::kept();
+            scratch.text_chars.clear();
+            scratch
+                .text_chars
+                .extend((0..g.gs_len()).map(|i| g.gs_first_char(i)));
+            let found = self.search_unsorted(
+                haystack,
+                similarity_threshold,
+                &g,
+                &scratch.text_chars,
+                profile,
+                (&mut scratch.queue, &mut scratch.visited),
+            );
+            scratch.keep();
+            found
         } else {
             let g = self.build_unicode_graphemes(haystack);
             if u32::try_from(g.gs_len()).is_err() {
@@ -1789,112 +1877,183 @@ impl FuzzyAhoCorasick {
                     graphemes: g.gs_len(),
                 });
             }
-            let text_chars: Vec<char> = (0..g.gs_len()).map(|i| g.gs_first_char(i)).collect();
-            if self.mappings.is_empty() {
-                match profile.max_edits_fast {
-                    1 => self.search_unsorted_impl::<false, true, 1, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    2 => self.search_unsorted_impl::<false, false, 2, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    3 => self.search_unsorted_impl::<false, false, 3, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    4 => self.search_unsorted_impl::<false, false, 4, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    5 => self.search_unsorted_impl::<false, false, 5, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    6 => self.search_unsorted_impl::<false, false, 6, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    _ => self.search_unsorted_impl::<false, false, 255, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                }
-            } else {
-                match profile.max_edits_fast {
-                    1 => self.search_unsorted_impl::<true, true, 1, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    2 => self.search_unsorted_impl::<true, false, 2, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    3 => self.search_unsorted_impl::<true, false, 3, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    4 => self.search_unsorted_impl::<true, false, 4, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    5 => self.search_unsorted_impl::<true, false, 5, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    6 => self.search_unsorted_impl::<true, false, 6, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                    _ => self.search_unsorted_impl::<true, false, 255, _>(
-                        haystack,
-                        similarity_threshold,
-                        &g,
-                        &text_chars,
-                        profile,
-                    ),
-                }
-            }
+            let mut scratch = SearchScratch::kept();
+            scratch.text_chars.clear();
+            scratch
+                .text_chars
+                .extend((0..g.gs_len()).map(|i| g.gs_first_char(i)));
+            let found = self.search_unsorted(
+                haystack,
+                similarity_threshold,
+                &g,
+                &scratch.text_chars,
+                profile,
+                (&mut scratch.queue, &mut scratch.visited),
+            );
+            scratch.keep();
+            found
+        })
+    }
+
+    /// The fuzzy search of a text laid out, by the code made for it: for mappings or none, for
+    /// the edits the profile allows in all where it allows no more than six and limits no kind
+    /// of them, and for whether the search can have the bound's table (see [`BoundPlan`]). A
+    /// search that cannot is made by code that knows of no table: what has been added to the
+    /// table's since is no weight on the search of a few patterns at a high threshold, a third
+    /// of a microsecond of which is how its loop happens to be laid out.
+    // (Inlined where it is called, twice: left to itself it was a call more, and the search of
+    // one edit, half a microsecond of it, took 1% more instructions for that.)
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn search_unsorted<'a, G: GraphemeStorage>(
+        &'a self,
+        haystack: &'a str,
+        similarity_threshold: f32,
+        graphemes: &G,
+        text_chars: &[char],
+        profile: &'a LimitProfile,
+        kept: (&mut Vec<State>, &mut Option<DedupTable>),
+    ) -> FuzzyMatches<'a> {
+        let (queue, visited) = kept;
+        macro_rules! search {
+            ($mappings:literal, $skip:literal, $edits:literal, $bound:literal, $plan:expr) => {
+                self.search_unsorted_impl::<$mappings, $skip, $edits, $bound, G>(
+                    haystack,
+                    similarity_threshold,
+                    graphemes,
+                    text_chars,
+                    profile,
+                    $plan,
+                    (&mut *queue, &mut *visited),
+                )
+            };
+        }
+        let edits = profile.max_edits_fast;
+        if !self.mappings.is_empty() {
+            return match edits {
+                1 => search!(true, true, 1, false, None),
+                2 => search!(true, false, 2, false, None),
+                3 => search!(true, false, 3, false, None),
+                4 => search!(true, false, 4, false, None),
+                5 => search!(true, false, 5, false, None),
+                6 => search!(true, false, 6, false, None),
+                _ => search!(true, false, 255, false, None),
+            };
+        }
+        if edits == 1 {
+            return search!(false, true, 1, false, None);
+        }
+        let plan = self.bound_plan(
+            text_chars.len(),
+            similarity_threshold,
+            profile,
+            !(2..=6).contains(&edits),
+        );
+        match (edits, plan.is_some()) {
+            (2, false) => search!(false, false, 2, false, None),
+            (2, true) => search!(false, false, 2, true, plan),
+            (3, false) => search!(false, false, 3, false, None),
+            (3, true) => search!(false, false, 3, true, plan),
+            (4, false) => search!(false, false, 4, false, None),
+            (4, true) => search!(false, false, 4, true, plan),
+            (5, false) => search!(false, false, 5, false, None),
+            (5, true) => search!(false, false, 5, true, plan),
+            (6, false) => search!(false, false, 6, false, None),
+            (6, true) => search!(false, false, 6, true, plan),
+            (_, false) => search!(false, false, 255, false, None),
+            (_, true) => search!(false, false, 255, true, plan),
+        }
+    }
+
+    /// Whether a search of a text of `text_len` graphemes at `similarity_threshold` under
+    /// `profile` can have the completion bound's table (see [`Self::completion_bound`]), and
+    /// then how: `None` for a search that never fills it. For a search with no mappings and of
+    /// two edits or more; `limits_path` for one under limits of the kinds of edit or of more
+    /// than six in all (`MAX_EDITS_FAST == 255` in `search_unsorted_impl`).
+    ///
+    /// The table costs a pass over the whole automaton per position of the text, so it is for
+    /// the searches it pays for: those whose longest pattern tolerates two missing letters.
+    /// Not with a beam, as the ceiling is not.
+    ///
+    /// When the automaton is small beside the text it is filled up front. Otherwise whether it
+    /// pays depends on how many states the search expands, which only the search tells. So the
+    /// first windows are searched without it, and it is filled once the states they took,
+    /// carried over the windows left, outweigh its cells -- the way `auto_beam` caps a search
+    /// by what it has spent. Bounding a search part-way is sound: the bound only drops states
+    /// that cannot reach a match.
+    fn bound_plan(
+        &self,
+        text_len: usize,
+        similarity_threshold: f32,
+        profile: &LimitProfile,
+        limits_path: bool,
+    ) -> Option<BoundPlan> {
+        let root = &self.nodes[0];
+        let pen = &self.penalties;
+        let max_penalties = root.prune_len - root.prune_len_over_weight * similarity_threshold;
+        let prune_at_push = self.beam_width.is_none() && self.auto_beam.is_none();
+        if !(prune_at_push && max_penalties >= 2.0 * pen.deletion.min(pen.substitution)) {
+            return None;
+        }
+        let nodes = self.nodes.len();
+        let cells = nodes.saturating_mul(text_len + 1);
+        // Under limits of an edit or two with no deletion among them, it is the limits that stop
+        // a state, not what it has spent: the table then drops next to nothing, and with a row
+        // for every node costs as much as the search (strict limits on a few hundred patterns
+        // measured 1.5-2x slower with it; see `few_rows` below for when its rows are few). A
+        // deletion is what multiplies the states: one for every child of every node.
+        let worth = !limits_path || {
+            let most = profile.gate_bounds(profile.get_node_limits(0));
+            let each = usize::from(most.insertions)
+                + usize::from(most.deletions)
+                + usize::from(most.substitutions)
+                + usize::from(most.swaps);
+            let edits = each.min(usize::from(most.edits));
+            edits >= 3 || (edits >= 2 && most.deletions >= 1)
+        };
+        // The positions a table may cover, and how far short of its end it stops serving: by
+        // the longest pattern and the insertions a match can pay for, past which no state of a
+        // window goes.
+        let span = (BOUND_MAX_CELLS / nodes.max(1)).saturating_sub(1);
+        // A float cast saturates: a negative or an infinite quotient is no stretch or no bound.
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let margin = if pen.insertion > 0.0 {
+            root.prune_len as usize + (max_penalties / pen.insertion) as usize + 2
+        } else {
+            usize::MAX
+        };
+        #[cfg(test)]
+        let (span, margin) = BOUND_STRETCH.with(|stretch| stretch.get().unwrap_or((span, margin)));
+        if !(text_len <= span || span / 2 >= margin) {
+            return None;
+        }
+        // Whether the rows no state can be at are left out of the table (`reachable`): it is
+        // then a small part of the automaton's, filled in a small part of the time, and is
+        // not waited with. Under limits the table drops little under, that goes for an
+        // automaton small beside the text only: the passes take time by the nodes, such a
+        // search by the text, and little of it (`BOUND_STRICT_NODES_PER_GRAPHEME`).
+        let few_rows = (worth
+            || cells <= BOUND_SMALL_CELLS
+            || nodes <= BOUND_STRICT_NODES_PER_GRAPHEME * text_len)
+            && self
+                .fill_plan()
+                .is_some_and(|plan| shallow(plan, profile).is_some());
+        if !(worth || cells <= BOUND_SMALL_CELLS || few_rows) {
+            return None;
+        }
+        // Not waited with -- but for the limits path under limits loose enough for a state to
+        // queue several. There a window that is heavy has the table within its first states
+        // (`BOUND_NODES_PER_QUEUED`), and a text of a letter or two, whose windows are not, is
+        // spared the passes over an automaton it hardly enters: 20,000 surnames took a third
+        // of a millisecond to search a single letter in, for the three hundred states that is.
+        let rows_at_once = few_rows && !(limits_path && worth);
+        Some(BoundPlan {
+            cells,
+            span,
+            margin,
+            worth,
+            few_rows,
+            at_once: rows_at_once || nodes <= BOUND_NODES_PER_GRAPHEME * text_len,
         })
     }
 
@@ -2081,11 +2240,15 @@ impl FuzzyAhoCorasick {
             .collect()
     }
 
+    // (One argument over what is asked for: the thread's queue and table, which come with the
+    // search and are no part of anything it is given.)
+    #[allow(clippy::too_many_arguments)]
     fn search_unsorted_impl<
         'a,
         const MAPPINGS: bool,
         const WINDOW_SKIP: bool,
         const MAX_EDITS_FAST: u8,
+        const BOUND: bool,
         G: GraphemeStorage,
     >(
         &'a self,
@@ -2094,6 +2257,8 @@ impl FuzzyAhoCorasick {
         graphemes: &G,
         text_chars: &[char],
         profile: &'a LimitProfile,
+        plan: Option<BoundPlan>,
+        (queue_kept, visited_kept): (&mut Vec<State>, &mut Option<DedupTable>),
     ) -> FuzzyMatches<'a> {
         if text_chars.is_empty() {
             return FuzzyMatches {
@@ -2122,7 +2287,12 @@ impl FuzzyAhoCorasick {
         // factor, not by the haystack, so this is deliberately small: capping it by the haystack
         // length keeps short inputs from paying for a large allocation they can never use, while
         // long ones still get the default. `reserve` is a capacity hint only.
-        let mut queue: Vec<State> = Vec::with_capacity(
+        //
+        // The queue is the thread's, kept from the search before (see `SearchScratch`), and its
+        // own here for as long as the search runs: a local the loop keeps in registers. (Every
+        // window empties it as it starts.)
+        let mut queue: Vec<State> = std::mem::take(queue_kept);
+        queue.reserve(
             self.beam_width
                 .unwrap_or(128)
                 .min(16usize.saturating_add(text_len as usize)),
@@ -2146,7 +2316,7 @@ impl FuzzyAhoCorasick {
         // constant and every `if dedup` below is eliminated before codegen -- the exact and one-edit
         // searches carry no hashing and no per-window reset at all, not a runtime branch.
         let dedup = dedup_needed(MAX_EDITS_FAST, MAPPINGS);
-        let mut visited = DedupTable::new(if dedup {
+        let expected = if dedup {
             // Size for the states one window is expected to expand. The dead-end filter keeps
             // that well below the raw branching factor, and the table grows itself if a window
             // turns out to be wider, so this only has to avoid the first few rehashes.
@@ -2159,7 +2329,13 @@ impl FuzzyAhoCorasick {
         } else {
             // Never probed: the exact and one-edit searches need no dedup (see `dedup_needed`).
             0
-        });
+        };
+        // The thread's, where it is as large: what the search before left in it is of windows
+        // gone by, which the first window here puts behind it as it does its own.
+        let mut visited = match visited_kept.take() {
+            Some(table) if table.slots.len() >= DedupTable::slots_for(expected) => table,
+            _ => DedupTable::new(expected),
+        };
 
         // Global penalty ceiling, used for the cheap push-time guards below: a state carrying more
         // penalty than this can never reach the threshold. The root reaches every pattern, so its
@@ -2385,20 +2561,9 @@ impl FuzzyAhoCorasick {
         // complete a match -- exactly so but for the edit limits, which it takes no more of
         // than the nodes they put out of reach.
         //
-        // The table costs a pass over the whole automaton per position of the text, so it is for
-        // the searches it pays for: those that may make two edits or more and whose longest
-        // pattern tolerates two missing letters. Not with mappings, where one grapheme of the
-        // text can take several of the pattern, and not with a beam, as the ceiling is not.
-        //
-        // When the automaton is small beside the text it is filled up front. Otherwise whether it
-        // pays depends on how many states the search expands, which only the search tells. So the
-        // first windows are searched without it, and it is filled once the states they took,
-        // carried over the windows left, outweigh its cells -- the way `auto_beam` caps a search
-        // by what it has spent. Bounding a search part-way is sound: the bound only drops states
-        // that cannot reach a match.
-        //
-        // Made of const generics only, so a constant in each instantiation.
-        let boundable = !MAPPINGS && MAX_EDITS_FAST >= 2;
+        // For the searches that can have it (`bound_plan`, which says how), and they are made
+        // by this code with `BOUND`: a constant, so that without it nothing below is.
+        let boundable = BOUND && !MAPPINGS && MAX_EDITS_FAST >= 2;
         // The limits path (`MAX_EDITS_FAST == 255`: edit limits per pattern or profile), whose
         // states cost the most and are the most numerous, also tests the bound on a state before
         // it is queued, as the ceiling is, and not only once it is dequeued (7-20% there), and
@@ -2406,45 +2571,16 @@ impl FuzzyAhoCorasick {
         // paths, whose searches are typically a few microseconds, either measured 2-10% slower,
         // so they leave the test to the dequeue and fill the bound between windows only.
         let limits_path = MAX_EDITS_FAST == 255;
-        let can_bound =
-            boundable && prune_at_push && max_penalties >= 2.0 * pen.deletion.min(pen.substitution);
-        let bound_cells = trie.len().saturating_mul(text_chars.len() + 1);
-        // Under limits of an edit or two with no deletion among them, it is the limits that stop
-        // a state, not what it has spent: the table then drops next to nothing, and with a row
-        // for every node costs as much as the search (strict limits on a few hundred patterns
-        // measured 1.5-2x slower with it; see `few_rows` below for when its rows are few). A
-        // deletion is what multiplies the states: one for every child of every node.
-        let worth = !limits_path || {
-            let most = profile.gate_bounds(profile.get_node_limits(0));
-            let each = usize::from(most.insertions)
-                + usize::from(most.deletions)
-                + usize::from(most.substitutions)
-                + usize::from(most.swaps);
-            let edits = each.min(usize::from(most.edits));
-            edits >= 3 || (edits >= 2 && most.deletions >= 1)
-        };
+        let plan = if boundable { plan } else { None };
+        let BoundPlan {
+            cells: bound_cells,
+            span: bound_span,
+            margin: bound_margin,
+            worth,
+            few_rows,
+            at_once,
+        } = plan.unwrap_or(BoundPlan::NONE);
         let mut bound: Option<CompletionBound> = None;
-        // Whether filling the table is still to be decided.
-        // The positions a table may cover, and how far short of its end it stops serving: by
-        // the longest pattern and the insertions a match can pay for, past which no state of a
-        // window goes.
-        // (Worked out where the bound can be filled only: a search of a few hundred nanoseconds
-        // has no time for a division it does not use.)
-        let bound_span = if can_bound {
-            (BOUND_MAX_CELLS / trie.len().max(1)).saturating_sub(1)
-        } else {
-            0
-        };
-        // A float cast saturates: a negative or an infinite quotient is no stretch or no bound.
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-        let bound_margin = if can_bound && pen.insertion > 0.0 {
-            root.prune_len as usize + (max_penalties / pen.insertion) as usize + 2
-        } else {
-            usize::MAX
-        };
-        #[cfg(test)]
-        let (bound_span, bound_margin) =
-            BOUND_STRETCH.with(|stretch| stretch.get().unwrap_or((bound_span, bound_margin)));
         macro_rules! fill_bound {
             ($from:expr) => {
                 self.completion_bound(
@@ -2457,30 +2593,9 @@ impl FuzzyAhoCorasick {
                 )
             };
         }
-        let fillable =
-            can_bound && (text_chars.len() <= bound_span || bound_span / 2 >= bound_margin);
-        // Whether the rows no state can be at are left out of the table (`reachable`): it is
-        // then a small part of the automaton's, filled in a small part of the time, and is
-        // not waited with. Under limits the table drops little under, that goes for an
-        // automaton small beside the text only: the passes take time by the nodes, such a
-        // search by the text, and little of it (`BOUND_STRICT_NODES_PER_GRAPHEME`).
-        let few_rows = fillable
-            && (worth
-                || bound_cells <= BOUND_SMALL_CELLS
-                || trie.len() <= BOUND_STRICT_NODES_PER_GRAPHEME * text_chars.len())
-            && self
-                .fill_plan()
-                .is_some_and(|plan| shallow(plan, profile).is_some());
-        let mut bound_pending = fillable && (worth || bound_cells <= BOUND_SMALL_CELLS || few_rows);
-        // Not waited with -- but for the limits path under limits loose enough for a state to
-        // queue several. There a window that is heavy has the table within its first states
-        // (`BOUND_NODES_PER_QUEUED`), and a text of a letter or two, whose windows are not, is
-        // spared the passes over an automaton it hardly enters: 20,000 surnames took a third
-        // of a millisecond to search a single letter in, for the three hundred states that is.
-        let rows_at_once = few_rows && !(limits_path && worth);
-        if bound_pending
-            && (rows_at_once || trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len())
-        {
+        // Whether filling the table is still to be decided.
+        let mut bound_pending = plan.is_some();
+        if bound_pending && at_once {
             bound = fill_bound!(0);
             bound_pending = false;
         }
@@ -2490,7 +2605,6 @@ impl FuzzyAhoCorasick {
 
         let mut effective_beam = self.beam_width;
         let mut states_expanded = 0usize;
-
         trace!(
             "=== fuzzy_search on {haystack:?} (similarity_threshold {similarity_threshold:.2}) ===",
         );
@@ -2538,6 +2652,18 @@ impl FuzzyAhoCorasick {
             }
             if bound.as_ref().is_some_and(|bound| start >= bound.until) {
                 bound = fill_bound!(start);
+            }
+            // A window no match can start in is not entered: the table tells it of the root as
+            // of any state, and the root would be queued, taken and dropped by it -- which under
+            // a few edits is all there is to most windows.
+            if boundable
+                && bound
+                    .as_ref()
+                    .is_some_and(|table| !table.affords(0, 0.0, start))
+            {
+                #[cfg(test)]
+                BOUND_WINDOWS_SKIPPED.with(|skipped| skipped.set(skipped.get() + 1));
+                continue;
             }
             // On the limits path, a window that turns out to queue enough states to pay for the
             // table on its own is not left to finish without it: the table is filled where the
@@ -2689,7 +2815,12 @@ impl FuzzyAhoCorasick {
                         STATES_EXPANDED.with(|c| c.set(c.get() + 1));
                     }
 
+                    // (Under a beam every state is looked up: see `DEDUP_FROM_QUEUED`. Asked
+                    // of `prune_at_push` here, of the few states of a window that come to it,
+                    // and not folded into a threshold held through the loop: held so, it cost
+                    // a search of four edits 4-8% on Zen 4, for no more instructions.)
                     if dedup
+                        && (queue.len() > DEDUP_FROM_QUEUED || !prune_at_push)
                         && visited
                             .probe_and_update(
                                 VisitedKey {
@@ -2702,6 +2833,8 @@ impl FuzzyAhoCorasick {
                             )
                             .is_some_and(|seen| seen <= penalties)
                     {
+                        #[cfg(test)]
+                        STATES_SEEN_BEFORE.with(|seen| seen.set(seen.get() + 1));
                         continue;
                     }
 
@@ -3300,7 +3433,171 @@ impl FuzzyAhoCorasick {
                 m
             })
             .collect();
+        *queue_kept = queue;
+        *visited_kept = Some(visited);
         FuzzyMatches { haystack, inner }
+    }
+}
+
+#[cfg(test)]
+mod search_scratch_tests {
+    use super::{BOUND_FILLS, DedupTable, SEARCH_SCRATCH, SEARCH_SCRATCH_KEPT, SearchScratch};
+    use crate::{FuzzyAhoCorasick, FuzzyAhoCorasickBuilder, FuzzyLimits, SearchOptions};
+
+    fn engine(edits: u8, patterns: &[&str]) -> FuzzyAhoCorasick {
+        FuzzyAhoCorasickBuilder::new()
+            .fuzzy(FuzzyLimits::new().edits(edits))
+            .case_insensitive(true)
+            .build(patterns.iter().copied())
+    }
+
+    fn found(engine: &FuzzyAhoCorasick, text: &str) -> Vec<(String, usize, usize, u8)> {
+        let mut found: Vec<_> = engine
+            .search(text, &SearchOptions::new().threshold(0.6))
+            .unwrap()
+            .iter()
+            .map(|m| (m.pattern.pattern.clone(), m.start, m.end, m.edits))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The queue, the table of states seen and the text's `char`s of one search are those of
+    /// the next, where they were: not asked for again.
+    #[test]
+    fn a_thread_keeps_what_a_search_worked_in() {
+        let engine = engine(2, &["saddam", "hussein"]);
+        drop(SearchScratch::kept());
+        let both = found(&engine, "a line with sadam and husein in it");
+        for pattern in ["saddam", "hussein"] {
+            assert!(
+                both.iter().any(|m| m.0 == pattern),
+                "no {pattern}: {both:?}"
+            );
+        }
+        let first = SearchScratch::kept();
+        assert!(first.queue.capacity() > 0, "no queue kept");
+        assert!(first.text_chars.capacity() >= 34, "no text kept");
+        let queue = first.queue.as_ptr();
+        let text = first.text_chars.as_ptr();
+        let seen = first
+            .visited
+            .as_ref()
+            .expect("no table kept")
+            .slots
+            .as_ptr();
+        SEARCH_SCRATCH.with(|kept| kept.set(first));
+        assert_ne!(found(&engine, "sadam again"), []);
+        let second = SearchScratch::kept();
+        assert_eq!(second.queue.as_ptr(), queue, "another queue");
+        assert_eq!(second.text_chars.as_ptr(), text, "another text");
+        assert_eq!(
+            second.visited.as_ref().map(|table| table.slots.as_ptr()),
+            Some(seen),
+            "another table"
+        );
+    }
+
+    /// What a long text or a heavy window made large goes back to the allocator, and what is
+    /// of the size kept does not.
+    #[test]
+    fn what_a_search_made_large_is_not_kept() {
+        SearchScratch {
+            queue: Vec::with_capacity(SEARCH_SCRATCH_KEPT),
+            visited: Some(DedupTable::new(SEARCH_SCRATCH_KEPT)),
+            text_chars: Vec::with_capacity(4 * SEARCH_SCRATCH_KEPT),
+        }
+        .keep();
+        let kept = SearchScratch::kept();
+        assert!(kept.queue.capacity() >= SEARCH_SCRATCH_KEPT);
+        assert!(kept.visited.is_some());
+        assert!(kept.text_chars.capacity() >= 4 * SEARCH_SCRATCH_KEPT);
+
+        SearchScratch {
+            queue: Vec::with_capacity(SEARCH_SCRATCH_KEPT + 1),
+            visited: Some(DedupTable::new(2 * SEARCH_SCRATCH_KEPT)),
+            text_chars: Vec::with_capacity(4 * SEARCH_SCRATCH_KEPT + 1),
+        }
+        .keep();
+        let kept = SearchScratch::kept();
+        assert_eq!(kept.queue.capacity(), 0, "a queue too large, kept");
+        assert!(kept.visited.is_none(), "a table too large, kept");
+        assert_eq!(kept.text_chars.capacity(), 0, "a text too long, kept");
+
+        // And by a search itself: a text of 20,000 letters.
+        let engine = engine(1, &["needle"]);
+        assert_eq!(found(&engine, &"hay nedle ".repeat(2000)).len(), 2000);
+        assert_eq!(SearchScratch::kept().text_chars.capacity(), 0);
+    }
+
+    /// Searches one after another on a thread -- of a window of thousands of states, of a line,
+    /// of a long text, of a text not ASCII, by automata of one edit and of four -- find what
+    /// each finds on a thread that has searched nothing.
+    #[test]
+    fn searches_in_a_row_find_what_each_finds_alone() {
+        let heavy = engine(4, &["aaaaaaaaaa"]);
+        let names = engine(2, &["saddam", "hussein", "ddamhu"]);
+        let words = engine(1, &["lorem", "ipsum", "porta"]);
+        let long = "Lorem ipsum dolor sit amet, vestibulum prta orci nec ".repeat(40);
+        let many = "a".repeat(60);
+        let searches: [(&FuzzyAhoCorasick, &str); 10] = [
+            (&heavy, &many),
+            (&names, "sadam"),
+            (&words, &long),
+            (
+                &names,
+                "this is a saddamhu example with sadam and ddamhu too",
+            ),
+            (&names, "über sáddam, hüssein -- и ещё husein"),
+            (&heavy, "aaaaabaaaa"),
+            (&words, "lorm"),
+            (&heavy, &many),
+            (&names, "hussein"),
+            (&words, "ipsum porta"),
+        ];
+        for round in 0..2 {
+            for (at, &(engine, text)) in searches.iter().enumerate() {
+                let alone =
+                    std::thread::scope(|scope| scope.spawn(|| found(engine, text)).join().unwrap());
+                assert_ne!(alone, [], "search {at} finds nothing");
+                assert_eq!(found(engine, text), alone, "search {at} of round {round}");
+            }
+        }
+    }
+
+    /// A search made as its thread ends -- from the destructor of something else the thread
+    /// kept, when what it kept for its searches is gone already -- is made like any other.
+    #[test]
+    fn a_search_as_its_thread_ends_is_made() {
+        use std::cell::RefCell;
+        use std::sync::mpsc::{Sender, channel};
+
+        struct AtTheEnd(Sender<(usize, u64)>);
+        impl Drop for AtTheEnd {
+            fn drop(&mut self) {
+                let engine = engine(3, &["hello", "world", "help"]);
+                BOUND_FILLS.with(|fills| fills.set(0));
+                let found = found(&engine, "helo wxrld").len();
+                let _ = self.0.send((found, BOUND_FILLS.with(std::cell::Cell::get)));
+            }
+        }
+        thread_local! {
+            static LAST: RefCell<Option<AtTheEnd>> = const { RefCell::new(None) };
+        }
+
+        let (send, receive) = channel();
+        std::thread::spawn(move || {
+            // Kept before the thread has searched anything, so let go of after what its
+            // searches keep.
+            LAST.with(|last| *last.borrow_mut() = Some(AtTheEnd(send)));
+            let engine = engine(3, &["hello", "world", "help"]);
+            assert_ne!(found(&engine, "helo wxrld"), []);
+        })
+        .join()
+        .unwrap();
+        let (found, fills) = receive.recv().expect("no search as the thread ended");
+        assert!(found >= 2, "{found} found as the thread ended");
+        assert!(fills > 0, "no table filled as the thread ended");
     }
 }
 
