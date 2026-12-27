@@ -307,9 +307,16 @@ macro_rules! trace {
 
 /// The completion bound of a search: see [`FuzzyAhoCorasick::completion_bound`].
 struct CompletionBound {
-    /// Per node and position of the text (its length included): the most a state there can have
-    /// spent and still complete a match.
+    /// Rows of `columns`, one per position of the text (its length included): in a node's
+    /// row, the most a state there can have spent and still complete a match. The first row
+    /// is that of every node that has none of its own, and affords nothing.
     slack: Vec<f32>,
+    /// Per node, where its row starts in `slack` -- or nothing, where every node has a row of
+    /// its own: they are then in the order of the nodes, the last node's first, and a row is
+    /// found without being looked up.
+    row_of: Vec<u32>,
+    /// Where the row of the first node starts, when every node has one.
+    top: usize,
     columns: usize,
     /// The position of the text the first column is for.
     from: usize,
@@ -423,15 +430,34 @@ impl FuzzyAhoCorasick {
         } else {
             reachable(plan, &found, &found_from, len, profile)
         };
-        // At the others no state completes a match, and nothing is afforded.
-        let mut slack: Vec<f32> = vec![
-            if reached.is_some() {
-                f32::NEG_INFINITY
-            } else {
-                0.0
+        // Those have a row each, the others share one that affords nothing: no state completes
+        // a match from them. A child's row comes before its parent's, and that one first of
+        // all, so that a row is worked out from what lies before it. Rows for the nodes
+        // reached only, and not one for each of the automaton's with most left as they were
+        // made, is what keeps a table of few rows from costing as much as the automaton is
+        // large.
+        let rows = reached.as_ref().map_or(self.nodes.len(), Vec::len);
+        debug_assert!(u32::try_from((rows + 1) * columns).is_ok());
+        let mut row_of: Vec<u32> = Vec::new();
+        if let Some(reached) = &reached {
+            row_of = vec![0; self.nodes.len()];
+            for (nth, &node) in reached.iter().enumerate() {
+                row_of[node as usize] = ((rows - nth) * columns) as u32;
+            }
+        }
+        let top = rows * columns;
+        let mut slack: Vec<f32> = vec![0.0; (rows + 1) * columns];
+        slack[..columns].fill(f32::NEG_INFINITY);
+        // Where a node's row starts (see `CompletionBound::row_of`).
+        macro_rules! row_at {
+            ($node:expr) => {
+                if row_of.is_empty() {
+                    top - $node * columns
+                } else {
+                    row_of[$node] as usize
+                }
             };
-            self.nodes.len() * columns
-        ];
+        }
         // A node's row, from those of its children. (A macro, for a loop of its own over all
         // the nodes and one over those reached: as a closure called from both, or one loop
         // that takes its node from either, the fill of a whole table measured 3-6% slower.)
@@ -440,14 +466,14 @@ impl FuzzyAhoCorasick {
                 let i: usize = $node;
                 let node = plan.nodes[i];
                 let children = node.first_child as usize..plan.nodes[i + 1].first_child as usize;
-                let (head, below) = slack.split_at_mut((i + 1) * columns);
-                let row = &mut head[i * columns..];
+                let (below, row) = slack.split_at_mut(row_at!(i));
+                let row = &mut row[..columns];
                 // What the patterns that end here tolerate: their ceiling.
                 row.fill(node.own_len - node.own_over_weight * similarity_threshold);
                 for c in children {
                     let letter = plan.nodes[c].letter as usize;
                     let cost = &taken[letter * columns..(letter + 1) * columns];
-                    let child = &below[(c - i - 1) * columns..(c - i) * columns];
+                    let child = &below[row_at!(c)..][..columns];
                     for (((best, &here), &next), &cost) in
                         row.iter_mut().zip(child).zip(&child[1..]).zip(cost)
                     {
@@ -465,7 +491,7 @@ impl FuzzyAhoCorasick {
                         let j = j as usize;
                         for g in grandchildren.clone() {
                             if letters[plan.nodes[g].letter as usize] == text_chars[j] {
-                                row[j] = row[j].max(below[(g - i - 1) * columns + j + 2] - swap);
+                                row[j] = row[j].max(below[row_at!(g) + j + 2] - swap);
                             }
                         }
                     }
@@ -513,6 +539,8 @@ impl FuzzyAhoCorasick {
         }
         Some(CompletionBound {
             slack,
+            row_of,
+            top,
             columns,
             from,
             until: if cut_short {
@@ -2028,9 +2056,15 @@ impl FuzzyAhoCorasick {
             let mut resume = false;
             let mut q_idx = 0;
             'attempt: loop {
-                let (slack, columns, bound_from) = match &bound {
-                    Some(b) => (b.slack.as_slice(), b.columns, b.from),
-                    None => (&[][..], 0, 0),
+                let (slack, row_of, top, columns, bound_from) = match &bound {
+                    Some(b) => (
+                        b.slack.as_slice(),
+                        b.row_of.as_slice(),
+                        b.top,
+                        b.columns,
+                        b.from,
+                    ),
+                    None => (&[][..], &[][..], 0, 0, 0),
                 };
                 // A compile-time `false` where the bound can never be filled.
                 let bounded = boundable && bound.is_some();
@@ -2042,9 +2076,15 @@ impl FuzzyAhoCorasick {
                         !bounded || {
                             // Past the table's last position nothing is known, and all goes.
                             let column = ($j as usize).wrapping_sub(bound_from);
-                            column >= columns
-                                || $penalties
-                                    <= slack[$node as usize * columns + column] + BOUND_SLACK
+                            column >= columns || {
+                                let node = $node as usize;
+                                let row = if row_of.is_empty() {
+                                    top - node * columns
+                                } else {
+                                    row_of[node] as usize
+                                };
+                                $penalties <= slack[row + column] + BOUND_SLACK
+                            }
                         }
                     };
                 }

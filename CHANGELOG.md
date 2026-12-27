@@ -6,7 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
-Search results are unchanged.
+Searches find the same matches. An unranked search of an automaton whose patterns all carry the
+same limits returns them in another order.
 
 ### Changed
 
@@ -26,6 +27,30 @@ Search results are unchanged.
   `substitutions(1)` -- a match was always held to both, but the search went on with states the
   total alone allowed, and dropped their matches at the end. It now stops them where they pass
   the cap.
+
+- **Limits that every pattern carries alike are the engine's.** `Pattern::fuzzy` with the same
+  limits on each pattern took the search to the path for limits that differ by pattern: a
+  bound looked up at every node, and none of what is made for a total alone -- the windows a
+  one-edit search skips, the states it walks in place. Such limits are now taken as if given to
+  the builder, alike in what they allow however they are written, and a total with caps no
+  less than itself (`edits(1).insertions(1).deletions(1)`) as the total it is. Dictionaries of
+  9,000 to 21,000 short words built that way are searched 2.5x faster, and keep no bounds a
+  node. An unranked search of such an automaton returns the same matches in another order.
+- **A table of few rows costs no more than its rows.** With the rows no state can be at left
+  out, a table still had a row's place for every node, cleared before each search. The rows
+  filled are now side by side, found through a list of where each node's is; a table with a row
+  for every node is addressed as before. The vocabulary search above is a further 1.1x faster.
+- **`SharedSearch` keeps the patterns it searches in a table of its own.** A pattern is looked up
+  for every automaton that holds it, twice: when the patterns are gathered and when an automaton
+  takes its matches. Those were two maps of the standard library, the second owning a `String` a
+  pattern; it is now one table, the texts end to end in one buffer and a key hashed a word of its
+  text at a time. The matches are side by side in one array, a pattern's a stretch of it, and a
+  pattern that the haystack's letters rule out is no longer copied first.
+- **`SharedSearch::matches_for` orders unranked matches by sorting a word a match** -- where it
+  starts, where it ends, its place -- and builds each match once, in its place, where it built
+  them all and merged them. With the table, the shared searches an application made and the
+  matches its automata took from them (1,500 searches of some 53 automata each, 40 matches an
+  automaton) take 1.15x less time.
 
 ### Documentation
 

@@ -130,7 +130,26 @@ impl FuzzyAhoCorasickBuilder {
         // gate covers all of them, not just the one ending there; the root is on every path. A
         // pattern without limits of its own falls back to the engine-wide ones, and with none of
         // those either it is exact and contributes a zero budget.
-        let has_pattern_limits = pattern_limits.iter().any(Option::is_some);
+        let mut has_pattern_limits = pattern_limits.iter().any(Option::is_some);
+        let (mut pattern_limits, mut limits) = (pattern_limits, limits);
+        // Limits that every pattern has alike are the engine's, whichever way they were given:
+        // a search is then gated on them at every node, with no bounds to look up for each,
+        // and where they come to a total alone it takes the path made for one. (Alike in what
+        // they allow: the bounds they come to tell that, and two that are written differently
+        // can come to the same.)
+        if has_pattern_limits {
+            let under = |own: &Option<FuzzyLimits>| {
+                own.as_ref()
+                    .or(limits.as_ref())
+                    .map(FuzzyLimits::effective_bounds)
+            };
+            let first = under(&pattern_limits[0]);
+            if first.is_some() && pattern_limits.iter().all(|own| under(own) == first) {
+                limits = pattern_limits[0].take().or(limits);
+                pattern_limits.fill(None);
+                has_pattern_limits = false;
+            }
+        }
         let mut node_limits: Vec<NodeLimits> = Vec::new();
         if has_pattern_limits {
             node_limits = vec![NodeLimits::default(); node_count];
@@ -157,12 +176,12 @@ impl FuzzyAhoCorasickBuilder {
         } else {
             match &limits {
                 None => 0, // exact match only
+                // A total alone -- or with caps that are no less, which then cap nothing.
                 Some(lim) => match lim.edits {
                     Some(e)
-                        if lim.insertions.is_none()
-                            && lim.deletions.is_none()
-                            && lim.substitutions.is_none()
-                            && lim.swaps.is_none() =>
+                        if [lim.insertions, lim.deletions, lim.substitutions, lim.swaps]
+                            .iter()
+                            .all(|cap| cap.is_none_or(|cap| cap >= e)) =>
                     {
                         e
                     }

@@ -1,6 +1,5 @@
 //! One search of a haystack shared by many automata: [`SharedSearch`].
 
-use crate::structs::FxHashMap;
 use crate::{
     FuzzyAhoCorasick, FuzzyAhoCorasickBuilder, FuzzyLimits, FuzzyMatch, FuzzyMatches,
     FuzzyPenalties, NumEdits, Order, Overlap, Pattern, ProfileId, SearchError, SearchOptions,
@@ -31,38 +30,136 @@ fn packed_limits(limits: Option<&FuzzyLimits>) -> u64 {
         })
 }
 
-/// The matches of the patterns of one text that have one weight and limits.
-struct Variant {
+/// A pattern searched: its [`Key`], and what it matched.
+struct Entry {
+    hash: u64,
+    /// Its text, a stretch of [`Searched::texts`].
+    text: std::ops::Range<usize>,
     weight: u32,
     limits: u64,
-    found: Vec<Found>,
+    /// Its matches, a stretch of [`Searched::all`].
+    found: std::ops::Range<usize>,
 }
 
-/// The matches of every pattern searched, by its [`Key`]: by text, then by the rest, so that a
-/// key looks them up without being made owned.
+/// The patterns searched, each once, by their [`Key`]s, and the matches of each.
+///
+/// A table of its own, not a map of the standard library: a key is looked up for every pattern
+/// of every automaton, twice -- when the patterns are gathered and when an automaton takes its
+/// matches -- and a map that outlives the automata has to own its keys, a `String` each. Here
+/// the texts are end to end in one, a key is hashed a word of its text at a time, and the
+/// table gathering fills is the one the matches are taken from.
 #[derive(Default)]
-struct FoundByKey(FxHashMap<String, Vec<Variant>>);
+struct Searched {
+    /// Per slot, one more than the place of an entry in `entries`, or `0` for none. An entry
+    /// is at the slot the top bits of its hash name, or the first free one after it.
+    slots: Vec<u32>,
+    entries: Vec<Entry>,
+    /// The patterns' texts, end to end.
+    texts: Vec<u8>,
+    /// The matches side by side, a pattern's together and in order of position.
+    all: Vec<Found>,
+}
 
-impl FoundByKey {
-    fn insert(&mut self, (text, weight, limits): Key<'_>, found: Vec<Found>) {
-        let variant = Variant {
-            weight,
-            limits,
-            found,
-        };
-        if let Some(variants) = self.0.get_mut(text) {
-            variants.push(variant);
-        } else {
-            self.0.insert(text.to_owned(), vec![variant]);
+impl Searched {
+    fn hash((text, weight, limits): Key<'_>) -> u64 {
+        const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(MIX);
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        // Eight bytes of `bytes` from `at`, and four, as numbers.
+        let eight = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let four = |at: usize| u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+        // The length is in the hash, so a text is told by its words however they overlap: a
+        // word at a time, the last one from the text's end.
+        let mut hash = (limits ^ u64::from(weight) << 32 ^ len as u64).wrapping_mul(MIX);
+        if len >= 8 {
+            let mut at = 0;
+            while at + 8 < len {
+                hash = mix(hash, eight(at));
+                at += 8;
+            }
+            hash = mix(hash, eight(len - 8));
+        } else if len >= 4 {
+            hash = mix(hash, four(0) << 32 | four(len - 4));
+        } else if len > 0 {
+            let (first, middle, last) = (bytes[0], bytes[len / 2], bytes[len - 1]);
+            hash = mix(
+                hash,
+                u64::from(first) << 16 | u64::from(middle) << 8 | u64::from(last),
+            );
+        }
+        hash
+    }
+
+    /// Where `key` is among the entries, or else the slot it would be put at. The table has a
+    /// free slot always, and at least one slot.
+    fn place(&self, key: Key<'_>, hash: u64) -> Result<usize, usize> {
+        let (text, weight, limits) = key;
+        let mask = self.slots.len() - 1;
+        // The top bits: the multiplication mixes upwards.
+        let mut slot = (hash >> (u64::BITS - self.slots.len().trailing_zeros())) as usize & mask;
+        loop {
+            let Some(at) = (self.slots[slot] as usize).checked_sub(1) else {
+                return Err(slot);
+            };
+            let entry = &self.entries[at];
+            if entry.hash == hash
+                && entry.weight == weight
+                && entry.limits == limits
+                && self.texts[entry.text.clone()] == *text.as_bytes()
+            {
+                return Ok(at);
+            }
+            slot = (slot + 1) & mask;
         }
     }
 
-    fn get(&self, (text, weight, limits): Key<'_>) -> Option<&[Found]> {
-        self.0
-            .get(text)?
-            .iter()
-            .find(|variant| variant.weight == weight && variant.limits == limits)
-            .map(|variant| variant.found.as_slice())
+    /// The place of `key` among the entries, and whether it was put there just now.
+    fn entry(&mut self, key: Key<'_>) -> (usize, bool) {
+        // Half full at most.
+        if self.entries.len() * 2 >= self.slots.len() {
+            self.grow();
+        }
+        let hash = Self::hash(key);
+        match self.place(key, hash) {
+            Ok(at) => (at, false),
+            Err(slot) => {
+                let from = self.texts.len();
+                self.texts.extend_from_slice(key.0.as_bytes());
+                self.entries.push(Entry {
+                    hash,
+                    text: from..self.texts.len(),
+                    weight: key.1,
+                    limits: key.2,
+                    found: 0..0,
+                });
+                // (An automaton's patterns are numbered in `u32`: so are those of many.)
+                self.slots[slot] = self.entries.len() as u32;
+                (self.entries.len() - 1, true)
+            }
+        }
+    }
+
+    fn grow(&mut self) {
+        let slots = (self.slots.len() * 2).max(64);
+        self.slots = vec![0; slots];
+        let mask = slots - 1;
+        for (at, entry) in self.entries.iter().enumerate() {
+            let mut slot = (entry.hash >> (u64::BITS - slots.trailing_zeros())) as usize & mask;
+            while self.slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.slots[slot] = at as u32 + 1;
+        }
+    }
+
+    /// What the pattern of `key` matched; `None` if it was not searched.
+    fn get(&self, key: Key<'_>) -> Option<&[Found]> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let at = self.place(key, Self::hash(key)).ok()?;
+        Some(&self.all[self.entries[at].found.clone()])
     }
 }
 
@@ -199,7 +296,13 @@ impl HaystackLetters {
     /// it lies in a stretch of that length, and the letters the pattern has more of than the
     /// stretch each cost an edit, and at least the cheapest one. A pattern that every stretch
     /// costs too much is ruled out.
-    fn rules_out(&self, pattern: &Pattern, threshold: f32, settings: &Settings) -> bool {
+    fn rules_out(
+        &self,
+        pattern: &Pattern,
+        limits: Option<&FuzzyLimits>,
+        threshold: f32,
+        settings: &Settings,
+    ) -> bool {
         let Some(haystack) = self.bytes.as_deref() else {
             return false;
         };
@@ -215,7 +318,7 @@ impl HaystackLetters {
             return false;
         }
         let budget = (total - (threshold - 1e-4) * total / pattern.weight) * 1.001;
-        let bounds = pattern.limits.as_ref().map(FuzzyLimits::effective_bounds);
+        let bounds = limits.map(FuzzyLimits::effective_bounds);
         // The edits a match may make of each kind the count is of.
         let (max_edits, max_missing, max_insertions) =
             bounds.map_or((u32::MAX, u32::MAX, u32::MAX), |b| {
@@ -325,7 +428,7 @@ pub struct SharedSearch<'h> {
     settings: Option<Settings>,
     /// The matches of every pattern searched; an entry with none for a pattern that matched
     /// nothing, so that a pattern never searched can be told from it.
-    found: FoundByKey,
+    searched: Searched,
 }
 
 impl<'h> SharedSearch<'h> {
@@ -347,8 +450,10 @@ impl<'h> SharedSearch<'h> {
         opts: &SearchOptions,
     ) -> Result<Self, SearchError> {
         let mut settings: Option<Settings> = None;
-        let mut keys: FxHashMap<Key<'e>, usize> = FxHashMap::default();
-        let mut patterns: Vec<Pattern> = Vec::new();
+        let mut searched = Searched::default();
+        // Each pattern as it was first met, in the order of the entries, with its limits under
+        // the profile.
+        let mut met: Vec<(&'e Pattern, Option<FuzzyLimits>)> = Vec::new();
         let mut first: Option<&FuzzyAhoCorasick> = None;
         for engine in automata {
             if engine.beam_width.is_some() || engine.auto_beam.is_some() {
@@ -366,10 +471,29 @@ impl<'h> SharedSearch<'h> {
                 None => settings = Some(own),
             }
             first.get_or_insert(engine);
-            for index in 0..engine.patterns.len() {
-                let (key, limits) = pattern_key(engine, index, opts.profile)?;
-                keys.entry(key).or_insert_with(|| {
-                    let pattern = &engine.patterns[index];
+            let limits_of = engine.limit_profile(opts.profile)?;
+            for (index, pattern) in engine.patterns.iter().enumerate() {
+                let limits = limits_under(limits_of, index);
+                if searched.entry(key_of(pattern, limits)).1 {
+                    met.push((pattern, limits.cloned()));
+                }
+            }
+        }
+        if let (Some(first), Some(settings)) = (first, settings.as_ref()) {
+            // A pattern whose letters every stretch of the haystack lacks too many of matches
+            // nowhere in it: it is left out of the search, and has no matches. A haystack is
+            // usually like few of the patterns, so this is much of them.
+            let letters = HaystackLetters::new(haystack, settings);
+            // Per entry, the place of its pattern among those searched for.
+            let mut place: Vec<Option<usize>> = Vec::with_capacity(met.len());
+            let mut patterns: Vec<Pattern> = Vec::with_capacity(met.len());
+            for (pattern, limits) in met {
+                if letters.rules_out(pattern, limits.as_ref(), opts.threshold, settings) {
+                    place.push(None);
+                } else {
+                    place.push(Some(patterns.len()));
+                    // Every pattern carries the limits it has under the profile as its own, so
+                    // the one automaton over them is searched under its default profile.
                     patterns.push(Pattern {
                         grapheme_len: pattern.grapheme_len,
                         pattern: pattern.pattern.clone(),
@@ -377,63 +501,42 @@ impl<'h> SharedSearch<'h> {
                         weight: pattern.weight,
                         limits,
                     });
-                    patterns.len() - 1
-                });
-            }
-        }
-        let mut found = FoundByKey::default();
-        // A pattern whose letters every stretch of the haystack lacks too many of matches
-        // nowhere in it: it is left out of the search, and has no matches. A haystack is
-        // usually like few of the patterns, so this is much of them.
-        if let Some(settings) = settings.as_ref() {
-            let letters = HaystackLetters::new(haystack, settings);
-            let mut kept: Vec<Pattern> = Vec::with_capacity(patterns.len());
-            let mut new_index: Vec<Option<usize>> = Vec::with_capacity(patterns.len());
-            for pattern in patterns {
-                if letters.rules_out(&pattern, opts.threshold, settings) {
-                    new_index.push(None);
-                } else {
-                    new_index.push(Some(kept.len()));
-                    kept.push(pattern);
                 }
             }
-            patterns = kept;
-            keys.retain(|key, index| {
-                if let Some(new) = new_index[*index] {
-                    *index = new;
-                    true
-                } else {
-                    found.insert(*key, Vec::new());
-                    false
-                }
-            });
-        }
-        if let Some(first) = first {
-            // Every pattern carries the limits it has under the profile as its own, so the one
-            // automaton over them is searched under its default profile.
-            let mut by_index: Vec<Vec<Found>> = vec![Vec::new(); patterns.len()];
+            let count = patterns.len();
             let union = FuzzyAhoCorasickBuilder::with_settings_of(first).build(patterns);
-            for m in union
+            let mut all: Vec<(usize, Found)> = union
                 .search_raw(haystack, opts.threshold, ProfileId::DEFAULT)?
                 .iter()
-            {
-                by_index[m.pattern_index].push(Found {
-                    start: m.start,
-                    end: m.end,
-                    similarity: m.similarity,
-                    insertions: m.insertions,
-                    deletions: m.deletions,
-                    substitutions: m.substitutions,
-                    swaps: m.swaps,
-                    edits: m.edits,
-                });
+                .map(|m| {
+                    let found = Found {
+                        start: m.start,
+                        end: m.end,
+                        similarity: m.similarity,
+                        insertions: m.insertions,
+                        deletions: m.deletions,
+                        substitutions: m.substitutions,
+                        swaps: m.swaps,
+                        edits: m.edits,
+                    };
+                    (m.pattern_index, found)
+                })
+                .collect();
+            // A pattern's together, and by position, once for every automaton that takes them
+            // (see `matches_for`).
+            all.sort_unstable_by_key(|(pattern, m)| (*pattern, m.start, m.end));
+            let mut from = vec![0usize; count + 1];
+            for (pattern, _) in &all {
+                from[pattern + 1] += 1;
             }
-            found.0.reserve(keys.len());
-            for (key, index) in keys {
-                // By position, once for every automaton that takes them (see `matches_for`).
-                let mut matches = std::mem::take(&mut by_index[index]);
-                matches.sort_unstable_by_key(|m| (m.start, m.end));
-                found.insert(key, matches);
+            for pattern in 0..count {
+                from[pattern + 1] += from[pattern];
+            }
+            searched.all = all.into_iter().map(|(_, m)| m).collect();
+            for (entry, place) in searched.entries.iter_mut().zip(place) {
+                if let Some(place) = place {
+                    entry.found = from[place]..from[place + 1];
+                }
             }
         }
         Ok(Self {
@@ -442,7 +545,7 @@ impl<'h> SharedSearch<'h> {
             overlap: opts.overlap,
             profile: opts.profile,
             settings,
-            found,
+            searched,
         })
     }
 
@@ -460,58 +563,73 @@ impl<'h> SharedSearch<'h> {
             return None;
         }
         let haystack: &'a str = self.haystack;
-        let mut matches = Vec::new();
-        // The patterns that matched at all: each a run of `matches`, in order of position.
+        // What each pattern matched, gathered pattern by pattern; each pattern's is a run in
+        // order of position.
+        let mut gathered: Vec<(&Found, usize)> = Vec::with_capacity(64);
         let mut runs = 0usize;
+        let limits_of = automaton.limit_profile(self.profile).ok()?;
         for (pattern_index, pattern) in automaton.patterns.iter().enumerate() {
-            let (key, _) = pattern_key(automaton, pattern_index, self.profile).ok()?;
-            let found = self.found.get(key)?;
+            let key = key_of(pattern, limits_under(limits_of, pattern_index));
+            let found = self.searched.get(key)?;
             runs += usize::from(!found.is_empty());
-            matches.extend(found.iter().map(|m| FuzzyMatch {
-                insertions: m.insertions,
-                deletions: m.deletions,
-                substitutions: m.substitutions,
-                swaps: m.swaps,
-                edits: m.edits,
-                pattern_index,
-                pattern,
-                start: m.start,
-                end: m.end,
-                similarity: m.similarity,
-                text: &haystack[m.start..m.end],
-            }));
+            gathered.extend(found.iter().map(|m| (m, pattern_index)));
         }
-        // Gathered pattern by pattern; left unranked they come by position, so that the result
-        // does not depend on the order of the automaton's patterns. Each pattern's are by
-        // position already, so they are merged rather than sorted: this is done for every
-        // automaton, and sorting them anew each time was most of it. (A ranking orders them
-        // whatever order they come in: its comparison leaves no two matches equal.)
-        if runs > 1 && self.order == Order::Unsorted {
+        let whole = |&(m, pattern_index): &(&Found, usize)| FuzzyMatch {
+            insertions: m.insertions,
+            deletions: m.deletions,
+            substitutions: m.substitutions,
+            swaps: m.swaps,
+            edits: m.edits,
+            pattern_index,
+            pattern: &automaton.patterns[pattern_index],
+            start: m.start,
+            end: m.end,
+            similarity: m.similarity,
+            text: &haystack[m.start..m.end],
+        };
+        // Left unranked they come by position, so that the result does not depend on the order
+        // of the automaton's patterns. (A ranking orders them whatever order they come in: its
+        // comparison leaves no two matches equal.) This is done for every automaton, and sorting
+        // the matches themselves was most of it, so what is sorted is a word a match: where it
+        // starts, where it ends, and its place among those gathered, which is by pattern.
+        let matches: Vec<FuzzyMatch<'a>> = if runs <= 1 || self.order != Order::Unsorted {
+            gathered.iter().map(whole).collect()
+        } else if haystack.len() < 1 << 16 && u32::try_from(gathered.len()).is_ok() {
+            let mut order: Vec<u64> = gathered
+                .iter()
+                .enumerate()
+                .map(|(place, (m, _))| (m.start as u64) << 48 | (m.end as u64) << 32 | place as u64)
+                .collect();
+            order.sort_unstable();
+            order
+                .iter()
+                .map(|&word| whole(&gathered[word as u32 as usize]))
+                .collect()
+        } else {
+            let mut matches: Vec<FuzzyMatch<'a>> = gathered.iter().map(whole).collect();
             matches.sort_by_key(|m| (m.start, m.end, m.pattern_index));
-        }
+            matches
+        };
         let mut matches = FuzzyMatches::from_matches(haystack, matches);
         matches.apply(self.order, self.overlap);
         Some(matches)
     }
 }
 
-/// A pattern's [`Key`] under `profile`, and the limits it has there.
-fn pattern_key(
-    engine: &FuzzyAhoCorasick,
-    index: usize,
-    profile: ProfileId,
-) -> Result<(Key<'_>, Option<FuzzyLimits>), SearchError> {
-    let limits_of = engine.limit_profile(profile)?;
-    let limits = limits_of.pattern_limits[index]
-        .clone()
-        .or_else(|| limits_of.limits.clone());
-    let pattern = &engine.patterns[index];
-    let key = (
+/// The limits the pattern at `index` has under a profile: its own there, or else the profile's.
+fn limits_under(profile: &crate::structs::LimitProfile, index: usize) -> Option<&FuzzyLimits> {
+    profile.pattern_limits[index]
+        .as_ref()
+        .or(profile.limits.as_ref())
+}
+
+/// A pattern's [`Key`], with the limits it has under the profile searched.
+fn key_of<'p>(pattern: &'p Pattern, limits: Option<&FuzzyLimits>) -> Key<'p> {
+    (
         pattern.pattern.as_str(),
         pattern.weight.to_bits(),
-        packed_limits(limits.as_ref()),
-    );
-    Ok((key, limits))
+        packed_limits(limits),
+    )
 }
 
 #[cfg(test)]
@@ -523,6 +641,102 @@ mod tests {
         Builder::new()
             .fuzzy(FuzzyLimits::new().edits(1))
             .case_insensitive(true)
+    }
+
+    /// The table of the patterns searched tells every key from every other, whatever the
+    /// length of its text, and a key it does not hold from all of them -- through its growing.
+    #[test]
+    fn every_key_searched_is_told_apart() {
+        let texts: Vec<String> = (0..700usize)
+            .map(|i| format!("{}{i}", "xy".repeat(i % 11)))
+            .collect();
+        let keys: Vec<Key<'_>> = texts
+            .iter()
+            .flat_map(|text| {
+                [(1.0f32, u64::MAX), (2.0, u64::MAX), (1.0, 7)]
+                    .map(|(weight, limits)| (text.as_str(), weight.to_bits(), limits))
+            })
+            .collect();
+        let mut searched = Searched::default();
+        assert!(searched.get(keys[0]).is_none());
+        for (nth, &key) in keys.iter().enumerate() {
+            assert_eq!(searched.entry(key), (nth, true), "{key:?}");
+            assert_eq!(searched.entry(key), (nth, false), "{key:?}");
+            // One match each, that says whose it is.
+            searched.all.push(Found {
+                start: nth,
+                end: nth,
+                similarity: 1.0,
+                insertions: 0,
+                deletions: 0,
+                substitutions: 0,
+                swaps: 0,
+                edits: 0,
+            });
+            searched.entries[nth].found = nth..nth + 1;
+        }
+        for (nth, &key) in keys.iter().enumerate() {
+            let found = searched.get(key).unwrap();
+            assert_eq!((found.len(), found[0].start), (1, nth), "{key:?}");
+            assert_eq!(searched.entry(key), (nth, false), "{key:?}");
+        }
+        for (text, weight, limits) in [
+            ("", 1.0f32, u64::MAX),
+            ("xy", 1.0, u64::MAX),
+            ("xy1", 3.0, u64::MAX),
+            ("xy1", 1.0, 8),
+            ("xyxyxyxyxyxyxyxyxyxy9", 1.0, u64::MAX),
+        ] {
+            assert!(
+                searched.get((text, weight.to_bits(), limits)).is_none(),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Left unranked, an automaton's matches come by position -- where they start, where they
+    /// end, then by pattern -- whatever the order of its patterns.
+    #[test]
+    fn unranked_matches_come_by_position() {
+        let names = "petrov ivan ivanov petr ivanova";
+        // A text past the length whose positions pack into a word with a match's place takes
+        // another way to the same order.
+        let long = format!("{}{names}", "- ".repeat(40_000));
+        let opts = SearchOptions::new().threshold(0.6);
+        for (haystack, patterns) in [
+            (names, ["ivanov", "petr", "ivan", "petrov"]),
+            (names, ["petrov", "ivan", "petr", "ivanov"]),
+            (long.as_str(), ["ivanov", "petr", "ivan", "petrov"]),
+        ] {
+            let engine = fuzzy().build(patterns);
+            let other = fuzzy().build(["sidorov", "ivan"]);
+            let shared = SharedSearch::new([&engine, &other], haystack, &opts).unwrap();
+            let taken = shared.matches_for(&engine).unwrap();
+            let places: Vec<_> = taken
+                .iter()
+                .map(|m| (m.start, m.end, m.pattern_index))
+                .collect();
+            let mut by_position = places.clone();
+            by_position.sort_unstable();
+            assert_eq!(places, by_position);
+            // Several patterns matched, at places that interleave: there was an order to make.
+            let patterns_met: Vec<usize> = places.iter().map(|place| place.2).collect();
+            assert!(
+                patterns_met
+                    .windows(2)
+                    .filter(|pair| pair[0] > pair[1])
+                    .count()
+                    > 1
+            );
+            let mut own: Vec<_> = engine
+                .search(haystack, &opts)
+                .unwrap()
+                .iter()
+                .map(|m| (m.start, m.end, m.pattern_index))
+                .collect();
+            own.sort_unstable();
+            assert_eq!(places, own);
+        }
     }
 
     #[test]
@@ -656,13 +870,9 @@ mod tests {
             let letters = HaystackLetters::new(&haystack, &settings);
             let opts = SearchOptions::new().threshold(threshold);
             let own = engine.search(&haystack, &opts).unwrap();
-            // The pattern as the shared search holds it: with its limits under the profile.
-            let (_, limits_under_profile) = pattern_key(&engine, 0, opts.profile).unwrap();
-            let held = Pattern {
-                limits: limits_under_profile,
-                ..engine.patterns[0].clone()
-            };
-            if letters.rules_out(&held, threshold, &settings) {
+            // The pattern as the shared search takes it: with its limits under the profile.
+            let limits = limits_under(engine.limit_profile(opts.profile).unwrap(), 0);
+            if letters.rules_out(&engine.patterns[0], limits, threshold, &settings) {
                 ruled_out += 1;
                 assert_eq!(
                     own.iter().count(),

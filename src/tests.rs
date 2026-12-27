@@ -2759,3 +2759,84 @@ fn one_edit_of_each_kind_keeps_the_nodes_on_its_path() {
         }
     }
 }
+
+/// Limits that every pattern carries alike are the engine's: the search takes the path it
+/// takes for limits given to the builder, and finds what it finds with them given either way.
+#[test]
+fn limits_every_pattern_has_alike_are_the_engines() {
+    let words = ["ivanov", "petrov", "sidorov", "ivan", "petr", "ivanova"];
+    let total = FuzzyLimits::new().edits(1);
+    // The same in other words: caps that are no less than the total cap nothing.
+    let spelt = FuzzyLimits::new()
+        .edits(1)
+        .insertions(1)
+        .deletions(1)
+        .substitutions(1)
+        .swaps(1);
+    let capped = FuzzyLimits::new().edits(2).substitutions(1);
+    let found = |engine: &FuzzyAhoCorasick, text: &str| {
+        let mut found: Vec<_> = engine
+            .search(text, &SearchOptions::new().threshold(0.5))
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m.start,
+                    m.end,
+                    m.pattern_index,
+                    m.similarity.to_bits(),
+                    m.edits,
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let texts = ["ivnaov petr", "pertov sidorof ivanovva", "ivn", "x"];
+    for (limits, fast) in [(&total, 1), (&spelt, 1), (&capped, 255)] {
+        let of_engine = FuzzyAhoCorasickBuilder::new()
+            .fuzzy(limits.clone())
+            .build(words);
+        let of_patterns = FuzzyAhoCorasickBuilder::new()
+            .build(words.map(|word| Pattern::from(word).fuzzy(limits.clone())));
+        // Some given the one way and the rest the other, and in different words.
+        let mixed = FuzzyAhoCorasickBuilder::new().fuzzy(limits.clone()).build(
+            words.iter().enumerate().map(|(nth, &word)| {
+                if nth % 2 == 0 {
+                    Pattern::from(word)
+                } else if fast == 1 {
+                    Pattern::from(word).fuzzy(spelt.clone())
+                } else {
+                    Pattern::from(word).fuzzy(limits.clone())
+                }
+            }),
+        );
+        for engine in [&of_engine, &of_patterns, &mixed] {
+            let profile = &engine.profiles[0];
+            assert!(!profile.has_pattern_limits, "{limits:?}");
+            assert!(profile.node_limits.is_empty(), "{limits:?}");
+            assert_eq!(profile.max_edits_fast, fast, "{limits:?}");
+            for text in texts {
+                assert_eq!(
+                    found(engine, text),
+                    found(&of_engine, text),
+                    "{limits:?} {text:?}"
+                );
+            }
+        }
+    }
+    // Limits that differ stay each pattern's own.
+    let differing = FuzzyAhoCorasickBuilder::new().build([
+        Pattern::from("ivanov").fuzzy(total.clone()),
+        Pattern::from("petrov").fuzzy(capped),
+    ]);
+    assert!(differing.profiles[0].has_pattern_limits);
+    // And so does one pattern's beside patterns that have none: those are exact.
+    let one = FuzzyAhoCorasickBuilder::new().build([
+        Pattern::from("ivanov").fuzzy(total),
+        Pattern::from("petrov"),
+    ]);
+    assert!(one.profiles[0].has_pattern_limits);
+    assert_eq!(found(&one, "petrof").len(), 0);
+    assert_ne!(found(&one, "ivanof").len(), 0);
+}
