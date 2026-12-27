@@ -3086,3 +3086,131 @@ fn a_table_of_few_rows_waits_for_a_window_that_is_heavy() {
         assert_eq!(matches >= 2, filled, "{matches} matches in {text:?}");
     }
 }
+
+/// The nodes within reach whatever the text are counted by the limits of the patterns through
+/// each (`LimitProfile::within_limit`): a few short patterns that allow many edits leave a
+/// large automaton of long ones, which allow few, its table of few rows.
+#[test]
+fn a_few_loose_patterns_leave_a_large_automaton_its_table_of_few_rows() {
+    use crate::search::{BOUND_FILLS, BOUND_SPARSE};
+    let mut seed = 0xA076_1D64_78BD_642F_u64;
+    let mut letter = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        char::from(b'a' + u8::try_from(seed % 9).unwrap())
+    };
+    let mut words: Vec<String> = Vec::new();
+    while words.len() < 400 {
+        let word: String = (0..9).map(|_| letter()).collect();
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    for short in ["abcd", "dcba", "bbdd"] {
+        words.push(short.to_owned());
+    }
+    // Three edits of any kind for the long, six of four kinds for the short.
+    let limits = |word: &str| {
+        if word.len() > 4 {
+            FuzzyLimits::new().edits(3)
+        } else {
+            FuzzyLimits::new()
+                .insertions(3)
+                .deletions(1)
+                .substitutions(1)
+                .swaps(1)
+        }
+    };
+    let pattern = |word: &String| Pattern::from(word.as_str()).fuzzy(limits(word));
+    let together = FuzzyAhoCorasickBuilder::new().build(words.iter().map(pattern));
+
+    // The root and its nine children and theirs are within three edits, and so are the nodes
+    // three letters deep; those of the short patterns four deep are within their six.
+    let profile = &together.profiles[0];
+    let nodes = together.nodes.len();
+    let within = profile.within_limit as usize;
+    assert!(nodes >= 2048, "{nodes} nodes");
+    assert!(
+        (91..nodes / 4).contains(&within),
+        "{within} of {nodes} nodes within their limits"
+    );
+
+    let options = SearchOptions::new().threshold(0.6);
+    let key = |m: &crate::FuzzyMatch| (m.start, m.end, m.edits, m.similarity.to_bits());
+    let text = format!("{} {}x{}", &words[7][1..], &words[20][..5], &words[20][5..]);
+    BOUND_FILLS.with(|fills| fills.set(0));
+    BOUND_SPARSE.with(|sparse| sparse.set(0));
+    let found = together.search(&text, &options).unwrap();
+    assert!(
+        BOUND_SPARSE.with(std::cell::Cell::get) > 0,
+        "the table was not one of few rows ({} filled)",
+        BOUND_FILLS.with(std::cell::Cell::get)
+    );
+    let mut matches = 0;
+    for (at, word) in words.iter().enumerate() {
+        let alone = FuzzyAhoCorasickBuilder::new().build([pattern(word)]);
+        let mut expected: Vec<_> = alone
+            .search(&text, &options)
+            .unwrap()
+            .iter()
+            .map(key)
+            .collect();
+        let mut got: Vec<_> = found
+            .iter()
+            .filter(|m| m.pattern_index == at)
+            .map(key)
+            .collect();
+        expected.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, expected, "{word:?} in {text:?}");
+        matches += got.len();
+    }
+    assert!(matches >= 2, "{matches} matches");
+}
+
+/// Several graphemes of the text inserted in a row, under limits that allow nothing else: every
+/// node of the pattern's path past them is one a state gets to and completes the pattern from
+/// by those insertions alone, wherever in the pattern they fall, and none is left out of the
+/// bound's table (the insertions taken by doubling in `reachable_in`).
+#[test]
+fn insertions_in_a_row_keep_the_nodes_on_their_path() {
+    use crate::search::{BOUND_FILLS, BOUND_SPARSE};
+    // (The longer pattern for the more insertions: the table is one of few rows where few of
+    // the nodes are within the edits allowed of the root.)
+    for (pattern, allowed) in [
+        ("abcdefghijkl", 2u8),
+        ("abcdefghijkl", 3),
+        ("abcdefghijklmnopqrstuvwy", 5),
+    ] {
+        let engine = FuzzyAhoCorasickBuilder::new()
+            .build([Pattern::from(pattern).fuzzy(FuzzyLimits::new().insertions(allowed))]);
+        for inserted in 2..=usize::from(allowed) {
+            for at in 1..pattern.len() {
+                // Among other words, so that the match is neither at the text's start nor end.
+                let text = format!(
+                    "zz {}{}{} zz",
+                    &pattern[..at],
+                    "x".repeat(inserted),
+                    &pattern[at..]
+                );
+                BOUND_FILLS.with(|fills| fills.set(0));
+                BOUND_SPARSE.with(|sparse| sparse.set(0));
+                let found = engine
+                    .search(&text, &SearchOptions::new().threshold(0.5))
+                    .unwrap();
+                assert!(
+                    BOUND_SPARSE.with(std::cell::Cell::get) > 0,
+                    "{allowed} allowed: no table of few rows for {text:?}, so this proved nothing"
+                );
+                assert!(
+                    found.iter().any(|m| m.start == 3
+                        && m.end == text.len() - 3
+                        && usize::from(m.insertions) == inserted
+                        && usize::from(m.edits) == inserted),
+                    "{allowed} allowed: {text:?} gave {found:?}"
+                );
+            }
+        }
+    }
+}

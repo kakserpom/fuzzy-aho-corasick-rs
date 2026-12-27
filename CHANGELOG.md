@@ -57,6 +57,24 @@ same limits returns them in another order.
   Dictionaries of 300 to 3,000 surnames under an insertion or three, a deletion, a substitution
   and a swap are searched 1.3-1.4x faster. A text too short to queue that many states is
   searched without the table, as before.
+- **The passes that tell the rows to fill take two thirds of the time.** They were most of
+  what a search of a large dictionary cost: 20,000 surnames, 109,000 nodes, a fifth of them
+  gone over for the twentieth whose rows are filled. A step was taken or not by the node and
+  its limits, and whether a child is reached at all is a toss of a coin: the processor guessed
+  wrong at every other node. The steps are now taken for every number of edits a word is kept
+  for, with what the limits do not allow masked out, a child is written to the list and stays
+  there or is written over, and the way back reads what the way down left in the list and not
+  the automaton again; a text of under 32 graphemes has its positions in half a word. That
+  dictionary is searched 1.26x faster, a vocabulary of 226 phrases 1.06x.
+- **The nodes within reach are counted by their own patterns' limits.** Whether the passes are
+  worth making was told by the nodes within the most edits any pattern allows, and a few
+  short patterns that allow many put most of an automaton there: of surnames under three
+  edits, more for the long, with the few of four letters under six, two thirds of 2,000 nodes
+  and a half of 20,000 -- but a quarter and a seventh of them within the edits of the
+  patterns through each. An automaton of 1,024 nodes or more is now told by those, counted
+  when it is built. Dictionaries of 300 to 3,000 such surnames are searched a further
+  1.3-1.6x faster; one of words of three or four letters, which are within reach whole, as
+  before.
 - **A table of few rows waits for a window that is heavy.** Under loose per-type limits it was
   filled before the first state whatever the text, by passes over the nodes within reach:
   20,000 surnames took a third of a millisecond to search one letter in, for the three hundred

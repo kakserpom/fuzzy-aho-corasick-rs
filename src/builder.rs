@@ -118,7 +118,7 @@ impl FuzzyAhoCorasickBuilder {
     /// The search-time limit data of one profile, given each pattern's limits under it, the
     /// engine-wide fallback, and each pattern's trie path (the nodes below the root it walks).
     fn limit_profile(
-        node_count: usize,
+        depths: &[u32],
         paths: &[Vec<u32>],
         pattern_limits: Box<[Option<FuzzyLimits>]>,
         limits: Option<FuzzyLimits>,
@@ -152,7 +152,7 @@ impl FuzzyAhoCorasickBuilder {
         }
         let mut node_limits: Vec<NodeLimits> = Vec::new();
         if has_pattern_limits {
-            node_limits = vec![NodeLimits::default(); node_count];
+            node_limits = vec![NodeLimits::default(); depths.len()];
             let global = limits.as_ref().map(FuzzyLimits::effective_bounds);
             for (path, own) in paths.iter().zip(&pattern_limits) {
                 let Some(bounds) = own.as_ref().map(FuzzyLimits::effective_bounds).or(global)
@@ -165,6 +165,13 @@ impl FuzzyAhoCorasickBuilder {
                 }
             }
         }
+
+        // The nodes no deeper than the edits their patterns allow in all: see the field.
+        let within_limit = node_limits
+            .iter()
+            .zip(depths)
+            .filter(|&(bounds, &depth)| depth as usize <= bounds.in_all())
+            .count() as u32;
 
         // Fast-path edit ceiling: when the global limits only constrain total `edits` (all
         // per-type fields `None`) and no pattern has its own limits, the hot loop can check
@@ -196,7 +203,9 @@ impl FuzzyAhoCorasickBuilder {
             has_pattern_limits,
             node_limits: node_limits.into_boxed_slice(),
             max_edits_fast,
+            within_limit,
             shared_keys: std::sync::OnceLock::new(),
+            reach_nodes: std::sync::OnceLock::new(),
         }
     }
 
@@ -604,16 +613,24 @@ impl FuzzyAhoCorasickBuilder {
 
         // The limit data of every profile: the default one from the builder's and the patterns' own
         // limits, then each extra profile from its rule.
+        // (Each node's depth first: a profile counts the nodes within its limits by it.)
+        let mut depths = vec![0u32; node_count];
+        for i in 0..node_count {
+            let below = depths[i] + 1;
+            for child in children_of(i) {
+                depths[child] = below;
+            }
+        }
         let mut profiles = Vec::with_capacity(1 + self.profiles.len());
         profiles.push(Self::limit_profile(
-            node_count,
+            &depths,
             &paths,
             patterns.iter().map(|p| p.limits.clone()).collect(),
             effective_limits,
         ));
         for rule in &self.profiles {
             profiles.push(Self::limit_profile(
-                node_count,
+                &depths,
                 &paths,
                 patterns
                     .iter()
@@ -756,11 +773,8 @@ impl FuzzyAhoCorasickBuilder {
             node.prune_len = len * PRUNE_MARGIN + PRUNE_SLACK;
             node.prune_len_over_weight = len / reach_weight[i] * PRUNE_MARGIN;
         }
-        for i in 0..node_count {
-            let below = nodes[i].depth + 1;
-            for child in children_of(i) {
-                nodes[child].depth = below;
-            }
+        for (node, &depth) in nodes.iter_mut().zip(&depths) {
+            node.depth = depth;
         }
 
         // Precompute multi-character mapping transitions, keyed by the node they apply from. Each

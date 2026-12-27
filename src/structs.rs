@@ -648,6 +648,17 @@ pub(crate) struct NodeLimits {
 }
 
 impl NodeLimits {
+    /// The edits a pattern within these bounds can make in all: its total, or what its kinds
+    /// come to.
+    pub(crate) fn in_all(self) -> usize {
+        usize::from(self.edits).min(
+            usize::from(self.insertions)
+                + usize::from(self.deletions)
+                + usize::from(self.substitutions)
+                + usize::from(self.swaps),
+        )
+    }
+
     /// Widen these bounds to cover `other`, slot by slot.
     pub(crate) fn union_with(&mut self, other: NodeLimits) {
         self.edits = self.edits.max(other.edits);
@@ -945,10 +956,33 @@ pub(crate) struct LimitProfile {
     /// constraints or per-pattern limits exist, so the full `within_limits_*` machinery is still
     /// required; `0` means exact-only.
     pub(crate) max_edits_fast: u8,
+    /// How many of the nodes are no deeper than the edits the patterns through them allow in
+    /// all, where patterns carry limits of their own (`0` where none does: [`FillPlan::within`]
+    /// tells it then). A state gets to each of those whatever the text, by deleting its way
+    /// there: what tells the nodes a state can be at is worth its passes where they are few.
+    pub(crate) within_limit: u32,
     /// Per pattern, what a [`SharedSearch`](crate::SharedSearch) knows it by beside its text
     /// and weight: the hash of its key and its limits under this profile as one word. Made the
     /// first time the automaton takes part in one under the profile.
     pub(crate) shared_keys: std::sync::OnceLock<Box<[(u64, u64)]>>,
+    /// Per node, what the passes that tell the nodes a state can be at read of it (`reachable`
+    /// in `search.rs`), side by side: made the first time a search under the profile takes
+    /// them.
+    pub(crate) reach_nodes: std::sync::OnceLock<Box<[ReachNode]>>,
+}
+
+/// A node as [`LimitProfile::reach_nodes`] keeps it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReachNode {
+    /// The node's first child; its last is the one before the next node's first.
+    pub(crate) first_child: u32,
+    /// The letter of the edge into the node, an index into [`FillPlan::letters`], or `u16::MAX`
+    /// for one past what fits.
+    pub(crate) letter: u16,
+    /// The most edits the patterns through the node allow in all.
+    pub(crate) limit: u8,
+    /// Whether a pattern ends at the node.
+    pub(crate) ends: bool,
 }
 
 /// The trie as the completion bound's table is filled from it: per node, what the fill reads of it,

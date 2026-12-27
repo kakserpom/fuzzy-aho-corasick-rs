@@ -579,6 +579,15 @@ impl FuzzyAhoCorasick {
 /// third of which, not half, is within reach by deletions alone.
 const REACH_SMALL_NODES: usize = 512;
 
+/// The nodes of an automaton from which the nodes within reach whatever the text are counted
+/// by the limits of the patterns through each, and not by the most any pattern allows. Under
+/// the limits of a dictionary of surnames -- three edits for most, more for the long, any of
+/// three kinds of them for the few of four letters -- that is a quarter of 2,000 nodes and a
+/// seventh of 20,000 by the one, two thirds and a half by the other; and with the table of
+/// what is left such a dictionary is searched 1.3-1.6x faster. A smaller automaton, which the
+/// passes cost as much as they save, is told as before.
+const REACH_OWN_LIMITS_NODES: usize = 1024;
+
 /// The most edits [`reachable`] follows a state for.
 const REACH_MOST_EDITS: usize = crate::structs::FillPlan::DEPTHS - 1;
 
@@ -607,8 +616,13 @@ fn reachable(
 ) -> Option<Vec<u32>> {
     let most = shallow(plan, profile)?;
     // A word of positions per number of edits, a node: four where they will do, as they do
-    // for most limits, and are half as much to carry from a node to its children.
-    match (len, most) {
+    // for most limits, and are half as much to carry from a node to its children; and a word
+    // no longer than the text needs.
+    let of_use = match (len, most) {
+        (0..32, 0..4) => reachable_in::<u32, 4>(plan, found, found_from, len, profile),
+        (0..32, 4..=REACH_MOST_EDITS) => {
+            reachable_in::<u32, { REACH_MOST_EDITS + 1 }>(plan, found, found_from, len, profile)
+        }
         (0..64, 0..4) => reachable_in::<u64, 4>(plan, found, found_from, len, profile),
         (0..64, 4..=REACH_MOST_EDITS) => {
             reachable_in::<u64, { REACH_MOST_EDITS + 1 }>(plan, found, found_from, len, profile)
@@ -618,7 +632,18 @@ fn reachable(
             reachable_in::<u128, { REACH_MOST_EDITS + 1 }>(plan, found, found_from, len, profile)
         }
         _ => None,
+    };
+    #[cfg(test)]
+    if of_use.is_some() {
+        assert_eq!(
+            of_use,
+            reachable_in_step_by_step::<u128, { REACH_MOST_EDITS + 1 }>(
+                plan, found, found_from, len, profile
+            ),
+            "the nodes of use, by the steps masked and by the steps taken one by one"
+        );
     }
+    of_use
 }
 
 /// Whether [`reachable`] is worth its passes over an automaton under a profile's limits, and
@@ -629,24 +654,19 @@ fn reachable(
 /// leave out, and the passes cost more than the rows they save.
 fn shallow(plan: &crate::structs::FillPlan, profile: &LimitProfile) -> Option<usize> {
     // The root's bounds are the most any pattern allows.
-    let most = edits_allowed(profile.gate_bounds(profile.get_node_limits(0)));
+    let most = profile.gate_bounds(profile.get_node_limits(0)).in_all();
     let nodes = plan.nodes.len() - 1;
-    let few = if nodes < REACH_SMALL_NODES {
-        nodes / 3
+    let (within_reach, few) = if nodes >= REACH_OWN_LIMITS_NODES && profile.has_pattern_limits {
+        // By the limits of the patterns through each node, where they differ in them: a few
+        // short patterns that allow many edits put most of an automaton within the most any
+        // allows, and next to none of it within its own.
+        (profile.within_limit, nodes / 2)
+    } else if nodes < REACH_SMALL_NODES {
+        (*plan.within.get(most)?, nodes / 3)
     } else {
-        nodes / 2
+        (*plan.within.get(most)?, nodes / 2)
     };
-    (*plan.within.get(most)? as usize <= few).then_some(most)
-}
-
-/// The edits a pattern within `bounds` can make in all: its total, or what its kinds come to.
-fn edits_allowed(bounds: NodeLimits) -> usize {
-    usize::from(bounds.edits).min(
-        usize::from(bounds.insertions)
-            + usize::from(bounds.deletions)
-            + usize::from(bounds.substitutions)
-            + usize::from(bounds.swaps),
-    )
+    (most <= REACH_MOST_EDITS && within_reach as usize <= few).then_some(most)
 }
 
 /// The positions of a text, a bit each: a word, or two for a text too long for one.
@@ -660,6 +680,7 @@ trait Positions:
     + std::ops::Shr<u32, Output = Self>
 {
     const NONE: Self;
+    const ALL: Self;
     /// The positions `0..=last`.
     fn up_to(last: usize) -> Self;
     fn only(position: u32) -> Self;
@@ -669,6 +690,7 @@ macro_rules! positions {
     ($word:ty) => {
         impl Positions for $word {
             const NONE: Self = 0;
+            const ALL: Self = <$word>::MAX;
             fn up_to(last: usize) -> Self {
                 <$word>::MAX >> (<$word>::BITS as usize - 1 - last)
             }
@@ -678,6 +700,7 @@ macro_rules! positions {
         }
     };
 }
+positions!(u32);
 positions!(u64);
 positions!(u128);
 
@@ -689,6 +712,12 @@ struct Reached<P, const WORDS: usize> {
     node: u32,
     parent: u32,
     children: (u32, u32),
+    /// Where the text has the letter of the edge into the node.
+    has: P,
+    /// The most edits the patterns through the node allow in all.
+    limit: u8,
+    /// Whether a pattern ends at the node.
+    ends: bool,
     at: [P; WORDS],
 }
 
@@ -701,9 +730,243 @@ fn reachable_in<P: Positions, const WORDS: usize>(
     len: usize,
     profile: &LimitProfile,
 ) -> Option<Vec<u32>> {
+    debug_assert!(WORDS.is_power_of_two());
     let everywhere = profile.gate_bounds(None);
     let bounds_at = |i: usize| *profile.node_limits.get(i).unwrap_or(&everywhere);
-    let edits_at = |i: usize| edits_allowed(bounds_at(i));
+    let edits_at = |i: usize| bounds_at(i).in_all();
+    // The root's bounds are the most any pattern allows.
+    let any = bounds_at(0);
+    let most = edits_at(0);
+    if most >= WORDS {
+        return None;
+    }
+    // What is read of a node, a word each and side by side: its letter and where its children
+    // are from the plan, its limit from the profile.
+    let nodes = profile.reach_nodes.get_or_init(|| {
+        plan.nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| crate::structs::ReachNode {
+                first_child: node.first_child,
+                letter: u16::try_from(node.letter).unwrap_or(u16::MAX),
+                limit: edits_at(i).min(usize::from(u8::MAX)) as u8,
+                ends: node.own_len != f32::NEG_INFINITY,
+            })
+            .collect()
+    });
+    // A bit per position of the text, its length included.
+    let all = P::up_to(len);
+    // Where the text has each letter.
+    let has: Vec<P> = found_from
+        .windows(2)
+        .map(|at| {
+            found[at[0] as usize..at[1] as usize]
+                .iter()
+                .fold(P::NONE, |has, &j| has | P::only(j))
+        })
+        .collect();
+    if has.len() >= usize::from(u16::MAX) {
+        return None;
+    }
+    // The steps below are taken for every number of edits a word is kept for, whatever the
+    // limits, and what the limits do not allow is masked out of them: a step that is taken or
+    // not by the node, and a loop as long as its limit, are branches the processor guesses
+    // wrong at every other node, and those were most of what the passes cost.
+    //
+    // An edit of a kind no pattern may make takes a state nowhere.
+    let allowed = |edits: NumEdits| if edits > 0 { P::ALL } else { P::NONE };
+    let (substituted, deleted, inserted, swapped) = (
+        allowed(any.substitutions),
+        allowed(any.deletions),
+        allowed(any.insertions),
+        allowed(any.swaps),
+    );
+    // Per limit, the positions kept for each number of edits: all of the text's for those
+    // within the limit, none for the rest.
+    let within: [[P; WORDS]; WORDS] = std::array::from_fn(|limit| {
+        std::array::from_fn(|edits| if edits <= limit { all } else { P::NONE })
+    });
+    // The root is where a state starts, at any position.
+    let mut reached: Vec<Reached<P, WORDS>> = Vec::with_capacity(64);
+    reached.push(Reached {
+        node: 0,
+        parent: 0,
+        children: (0, 0),
+        has: P::NONE,
+        limit: most as u8,
+        ends: nodes[0].ends,
+        at: within[most],
+    });
+    // The list is kept longer than what is listed (`last`), by places for the children of the
+    // node gone over: a child is written where the next one is to go, and stays there or is
+    // written over. (Whether one is reached is a toss of a coin to the processor, which a
+    // branch on it would pay for.)
+    let mut last = 1;
+    let mut next = 0;
+    while next < last {
+        let Reached {
+            node,
+            parent,
+            has: has_own,
+            at,
+            ..
+        } = reached[next];
+        let above = reached[parent as usize].at;
+        let node = node as usize;
+        let own_next = has_own >> 1;
+        // Two graphemes swapped are the node's letter and the child's: the root has none.
+        let over = if node == 0 { P::NONE } else { swapped };
+        let first = last;
+        let children = nodes[node].first_child..nodes[node + 1].first_child;
+        if reached.len() < last + children.len() {
+            let longer = (last + children.len()).max(reached.len() * 2);
+            reached.resize(longer, reached[0]);
+        }
+        for child in children {
+            let of_child = nodes[child as usize];
+            let has_child = has[usize::from(of_child.letter)];
+            let limit = usize::from(of_child.limit).min(most);
+            let keep = &within[limit];
+            // The steps that take a state to the child: its letter matched, and by one edit
+            // more another letter taken for it, it deleted, or it and the node's swapped.
+            let swap_at = has_child & own_next;
+            let mut to = [P::NONE; WORDS];
+            for edits in 0..WORDS {
+                to[edits] = (at[edits] & has_child) << 1;
+            }
+            for edits in 1..WORDS {
+                let before = at[edits - 1];
+                to[edits] |= before << 1 & substituted
+                    | before & deleted
+                    | (above[edits - 1] & swap_at) << 2 & over;
+            }
+            // And graphemes of the text inserted once there, one more edit each: `k` of them
+            // from `k` edits fewer, taken by doubling.
+            if inserted != P::NONE {
+                let mut by = 1;
+                while by < WORDS {
+                    for edits in (by..WORDS).rev() {
+                        to[edits] |= to[edits - by] << by as u32;
+                    }
+                    by *= 2;
+                }
+            }
+            for edits in 0..WORDS {
+                to[edits] = to[edits] & keep[edits];
+            }
+            // A swap goes over a child to its own children, and can where no state gets to
+            // the child itself: it is listed then, with no positions, for what is below it.
+            // (Told without a branch, as is whether the child is listed: see above the loop.)
+            #[allow(clippy::needless_bitwise_bool)]
+            let swapped_over = (swapped != P::NONE)
+                & (limit > 0)
+                & (at[limit.saturating_sub(1)] & has_child >> 1 != P::NONE)
+                & (of_child.first_child != nodes[child as usize + 1].first_child);
+            reached[last] = Reached {
+                node: child,
+                parent: next as u32,
+                children: (0, 0),
+                has: has_child,
+                limit: limit as u8,
+                ends: of_child.ends,
+                at: to,
+            };
+            // (The positions of fewer edits are among those of more.)
+            last += usize::from((to[limit] != P::NONE) | swapped_over);
+        }
+        reached[next].children = (first as u32, last as u32);
+        next += 1;
+    }
+    reached.truncate(last);
+    // The same backwards, a child before its parent: per node reached and number of edits, the
+    // positions a state there can complete a pattern from by making no more. A pattern that
+    // ends at the node is complete; the rest is the steps above, each taken from its end.
+    // A state is of use where it can get to and complete a pattern from within the edits the
+    // node's patterns allow in all, and a node where there is such a position.
+    //
+    // What it reads of a node is what the way down left in the list: the automaton's own
+    // arrays, gone over once already, are not gone over again.
+    let mut from: Vec<[P; WORDS]> = vec![[P::NONE; WORDS]; reached.len()];
+    // Listed from the end, as the nodes are gone over from the last: in order of their numbers.
+    let mut of_use: Vec<u32> = vec![0; reached.len()];
+    let mut first_of_use = reached.len();
+    for this in (0..reached.len()).rev() {
+        let Reached {
+            node,
+            children,
+            limit,
+            ends,
+            at,
+            ..
+        } = reached[this];
+        let limit = limit as usize;
+        let mut own = [P::NONE; WORDS];
+        if ends {
+            // A pattern ends here: complete, wherever in the text.
+            own = [all; WORDS];
+        } else {
+            for child in children.0..children.1 {
+                let child = child as usize;
+                let below = from[child];
+                let letter = reached[child].has;
+                own[0] |= below[0] >> 1 & letter;
+                for edits in 1..WORDS {
+                    let before = below[edits - 1];
+                    own[edits] |=
+                        below[edits] >> 1 & letter | before >> 1 & substituted | before & deleted;
+                }
+                if swapped != P::NONE {
+                    let grandchildren = reached[child].children;
+                    for grandchild in grandchildren.0..grandchildren.1 {
+                        let grandchild = grandchild as usize;
+                        let over = reached[grandchild].has & letter >> 1;
+                        let beyond = from[grandchild];
+                        for edits in 1..WORDS {
+                            own[edits] |= beyond[edits - 1] >> 2 & over;
+                        }
+                    }
+                }
+            }
+            if inserted != P::NONE {
+                let mut by = 1;
+                while by < WORDS {
+                    for edits in (by..WORDS).rev() {
+                        own[edits] |= own[edits - by] >> by as u32;
+                    }
+                    by *= 2;
+                }
+            }
+            for (positions, keep) in own.iter_mut().zip(&within[limit]) {
+                *positions = *positions & *keep;
+            }
+        }
+        from[this] = own;
+        // A state that has made `edits` gets there and has `limit - edits` left to complete a
+        // pattern by. (Past the limit no state gets there: nothing meets.)
+        let mut meet = P::NONE;
+        for (edits, &positions) in at.iter().enumerate() {
+            meet |= positions & own[limit.wrapping_sub(edits) & (WORDS - 1)];
+        }
+        of_use[first_of_use - 1] = node;
+        first_of_use -= usize::from(meet != P::NONE);
+    }
+    of_use.drain(..first_of_use);
+    Some(of_use)
+}
+
+/// [`reachable_in`] as it was first written, a step at a time and each under its condition:
+/// what the tests hold it to.
+#[cfg(test)]
+fn reachable_in_step_by_step<P: Positions, const WORDS: usize>(
+    plan: &crate::structs::FillPlan,
+    found: &[u32],
+    found_from: &[u32],
+    len: usize,
+    profile: &LimitProfile,
+) -> Option<Vec<u32>> {
+    let everywhere = profile.gate_bounds(None);
+    let bounds_at = |i: usize| *profile.node_limits.get(i).unwrap_or(&everywhere);
+    let edits_at = |i: usize| bounds_at(i).in_all();
     // The root's bounds are the most any pattern allows.
     let any = bounds_at(0);
     let most = edits_at(0);
@@ -727,6 +990,9 @@ fn reachable_in<P: Positions, const WORDS: usize>(
         node: 0,
         parent: 0,
         children: (0, 0),
+        has: P::NONE,
+        limit: 0,
+        ends: false,
         at: [all; WORDS],
     });
     let letter_of = |node: usize| plan.nodes[node].letter as usize;
@@ -772,6 +1038,9 @@ fn reachable_in<P: Positions, const WORDS: usize>(
                     node: child,
                     parent: next as u32,
                     children: (0, 0),
+                    has: P::NONE,
+                    limit: 0,
+                    ends: false,
                     at: to,
                 });
             }
