@@ -188,6 +188,12 @@ thread_local! {
 /// up front when the automaton has no more nodes than this for each grapheme of the text: its
 /// table takes time in proportion to the nodes, the search to the text.
 const BOUND_NODES_PER_GRAPHEME: usize = 16;
+/// Under limits that stop a state before what it has spent does (see `worth` in
+/// `search_unsorted_impl`), the table is filled where its rows are few and the automaton has no
+/// more nodes than this for each grapheme of the text. Surnames under an insertion and a
+/// substitution, searched in names of 15 to 30 letters: 2.5x faster at 2,000 nodes, 1.2-1.7x at
+/// 7,000, the same at 13,000 to 19,000, and up to 2x slower past that were the table filled.
+const BOUND_STRICT_NODES_PER_GRAPHEME: usize = 512;
 /// A larger automaton has the table filled once the search has shown it to pay: when the states
 /// its windows are projected to take, times this, reach the table's cells. A cell costs about
 /// half a nanosecond to fill and a state tens of them.
@@ -1925,9 +1931,10 @@ impl FuzzyAhoCorasick {
             boundable && prune_at_push && max_penalties >= 2.0 * pen.deletion.min(pen.substitution);
         let bound_cells = trie.len().saturating_mul(text_chars.len() + 1);
         // Under limits of an edit or two with no deletion among them, it is the limits that stop
-        // a state, not what it has spent: the table then drops next to nothing, and costs as
-        // much as the search (strict limits on a few hundred patterns measured 1.5-2x slower
-        // with it). A deletion is what multiplies the states: one for every child of every node.
+        // a state, not what it has spent: the table then drops next to nothing, and with a row
+        // for every node costs as much as the search (strict limits on a few hundred patterns
+        // measured 1.5-2x slower with it; see `few_rows` below for when its rows are few). A
+        // deletion is what multiplies the states: one for every child of every node.
         let worth = !limits_path || {
             let most = profile.gate_bounds(profile.get_node_limits(0));
             let each = usize::from(most.insertions)
@@ -1971,18 +1978,21 @@ impl FuzzyAhoCorasick {
                 )
             };
         }
-        let mut bound_pending = can_bound
-            && (text_chars.len() <= bound_span || bound_span / 2 >= bound_margin)
-            && (worth || bound_cells <= BOUND_SMALL_CELLS);
+        let fillable =
+            can_bound && (text_chars.len() <= bound_span || bound_span / 2 >= bound_margin);
         // Whether the rows no state can be at are left out of the table (`reachable`): it is
         // then a small part of the automaton's, filled in a small part of the time, and is
-        // not waited with. (Only where the table is `worth` filling at all: under limits it
-        // drops little under, a large automaton's passes still cost several searches --
-        // strict limits on 20,000 patterns measured 3x slower with it, on 300 2x faster.)
-        let few_rows = bound_pending
+        // not waited with. Under limits the table drops little under, that goes for an
+        // automaton small beside the text only: the passes take time by the nodes, such a
+        // search by the text, and little of it (`BOUND_STRICT_NODES_PER_GRAPHEME`).
+        let few_rows = fillable
+            && (worth
+                || bound_cells <= BOUND_SMALL_CELLS
+                || trie.len() <= BOUND_STRICT_NODES_PER_GRAPHEME * text_chars.len())
             && self
                 .fill_plan()
                 .is_some_and(|plan| shallow(plan, profile).is_some());
+        let mut bound_pending = fillable && (worth || bound_cells <= BOUND_SMALL_CELLS || few_rows);
         if bound_pending && (few_rows || trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len())
         {
             bound = fill_bound!(0);

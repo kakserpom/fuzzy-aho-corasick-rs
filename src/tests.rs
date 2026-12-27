@@ -2840,3 +2840,91 @@ fn limits_every_pattern_has_alike_are_the_engines() {
     assert_eq!(found(&one, "petrof").len(), 0);
     assert_ne!(found(&one, "ivanof").len(), 0);
 }
+
+/// Under limits that stop a state before what it has spent does -- an insertion and a
+/// substitution, no deletion -- the bound's table is filled where the automaton is small beside
+/// the text and left alone where it is not (`BOUND_STRICT_NODES_PER_GRAPHEME` in `search.rs`),
+/// and the search finds the same either way.
+#[test]
+fn strict_limits_fill_the_bound_of_an_automaton_small_beside_the_text() {
+    use crate::search::BOUND_FILLS;
+    // Words of ten letters, no two alike in their first three: some 7,000 nodes.
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut letter = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        char::from(b'a' + u8::try_from(seed % 20).unwrap())
+    };
+    let words: Vec<String> = (0..900_u32)
+        .map(|at| {
+            let head: String = [at / 400, at / 20 % 20, at % 20]
+                .iter()
+                .map(|&digit| char::from(b'a' + u8::try_from(digit).unwrap()))
+                .collect();
+            let tail: String = (0..7).map(|_| letter()).collect();
+            format!("{head}{tail}")
+        })
+        .collect();
+    let limits = |at: usize| {
+        if at % 2 == 0 {
+            FuzzyLimits::new().insertions(1).substitutions(1)
+        } else {
+            FuzzyLimits::new().insertions(1)
+        }
+    };
+    let engine = FuzzyAhoCorasickBuilder::new().build(
+        words
+            .iter()
+            .enumerate()
+            .map(|(at, word)| Pattern::from(word.as_str()).fuzzy(limits(at))),
+    );
+    let options = SearchOptions::new().threshold(0.5);
+    // `z` is in no word.
+    let substituted = format!("{}z{}", &words[10][..4], &words[10][5..]);
+    let inserted = format!("{}z{}", &words[11][..6], &words[11][6..]);
+
+    // Ten letters of text to some 7,000 nodes: the table is not worth its passes.
+    BOUND_FILLS.with(|fills| fills.set(0));
+    let found = engine.search(&substituted, &options).unwrap();
+    assert_eq!(
+        BOUND_FILLS.with(std::cell::Cell::get),
+        0,
+        "the bound was filled for a text of ten letters"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|m| m.pattern_index == 10 && m.substitutions == 1 && m.edits == 1),
+        "{found:?}"
+    );
+    let alone = found
+        .iter()
+        .filter(|m| m.pattern_index == 10)
+        .map(|m| (m.end - m.start, m.edits))
+        .collect::<Vec<_>>();
+
+    // The same words in a text of some forty letters: it is.
+    let text = format!("zzzz {substituted} zzzz {inserted} zzzz");
+    BOUND_FILLS.with(|fills| fills.set(0));
+    let found = engine.search(&text, &options).unwrap();
+    assert!(
+        BOUND_FILLS.with(std::cell::Cell::get) > 0,
+        "the bound was not filled for {text:?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|m| m.pattern_index == 10)
+            .map(|m| (m.end - m.start, m.edits))
+            .collect::<Vec<_>>(),
+        alone,
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|m| m.pattern_index == 11 && m.insertions == 1 && m.edits == 1),
+        "{found:?}"
+    );
+}

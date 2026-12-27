@@ -40,6 +40,14 @@ same limits returns them in another order.
   out, a table still had a row's place for every node, cleared before each search. The rows
   filled are now side by side, found through a list of where each node's is; a table with a row
   for every node is addressed as before. The vocabulary search above is a further 1.1x faster.
+- **Strict limits fill the table too, where the automaton is small beside the text.** Under an
+  edit or two with no deletion among them the table drops little, and was not filled past a few
+  nodes: with a row for every node it cost as much as the search. With the rows no state can be
+  at left out it pays again -- up to a size, as the passes that tell those rows take time by the
+  nodes and such a search by the text. It is now filled where the automaton has no more than 512
+  nodes for each letter of the text. Surnames under an insertion and a substitution, searched in
+  names of 15 to 30 letters: 2.3x faster for 300 of them (2,300 nodes), 1.2-1.7x for 1,000
+  (7,000 nodes), as before for 3,000 and more.
 - **`SharedSearch` keeps the patterns it searches in a table of its own.** A pattern is looked up
   for every automaton that holds it, twice: when the patterns are gathered and when an automaton
   takes its matches. Those were two maps of the standard library, the second owning a `String` a
