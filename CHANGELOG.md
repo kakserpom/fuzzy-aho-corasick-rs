@@ -6,8 +6,23 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-27
+
 Searches find the same matches. An unranked search of an automaton whose patterns all carry the
 same limits returns them in another order.
+
+On the name-screening workload of 0.8.4 and 0.8.5, against 0.8.5, on an Apple M5 and on a Zen 4
+server: an automaton of 300 to 3,000 surnames is searched 1.75-2.5x faster, of 20,000 2.5-2.7x;
+under a fixed budget of two edits 2.7-3.4x, of three 2.1-2.4x; under strict limits 1.8-2.5x, of
+20,000 1.1x. One automaton per record 1.06-1.16x, under two edits 1.9-2.0x, under strict limits
+1.4-1.5x; `SharedSearch` 1.18x. A few patterns in a line 1.01-1.12x. A 70k-grapheme document
+against 300 surnames as before, against one record's automaton 1.1-1.2x. Building as before,
+within 1%. One case is slower: a budget of four edits with no beam, by 2-3% on Zen 4, with 2%
+fewer instructions; on the M5 it is as before.
+
+The searches the application that workload is modelled on makes of this crate, recorded and
+replayed: 4.0x faster on the M5 and 4.8x on Zen 4 -- 1.25-1.37x those through `SharedSearch`,
+4.8-5.7x those of an automaton searched directly. In the application a query is 1.1x faster.
 
 ### Changed
 
