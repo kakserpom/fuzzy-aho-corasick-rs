@@ -24,7 +24,7 @@ let engine = FuzzyAhoCorasickBuilder::new()
 | `similarity(&'static Similarity)` | Custom symbol similarity table. See [Custom Similarity](../similarity/custom.md). |
 | `min_symbol_similarity(f32)` | Reject substitutions below a per-symbol floor. See [Weakest-Link Floor](../similarity/floor.md). |
 | `mapping(a, b)` / `mapping_scored(a, b, s)` | Multi-character equivalences. See [Mappings](../similarity/mappings.md). |
-| `beam_width(usize)` | Cap the active frontier (approximate; faster). See [Bounding](../performance/bounding.md). |
+| `beam_width(usize)` | Cap the active frontier (approximate; bounds the worst case). See [Bounding](../performance/bounding.md). |
 | `auto_beam(budget, width)` | Stay exact until a state budget, then beam. See [Bounding](../performance/bounding.md). |
 | `build(patterns)` | Build the immutable engine. |
 | `build_replacer(pairs)` | Build a [`FuzzyReplacer`] from `(pattern, replacement)` pairs. |
@@ -103,6 +103,13 @@ for another is a substitution like any other (see [the matching model](../concep
 `fuzzy(..)` on the builder sets the **global** default. Individual patterns can override it with
 their own limits (see [Patterns & Weights](patterns.md)); a pattern's own limits take precedence over
 the global default for that pattern.
+
+Limits that every pattern carries alike are the automaton's: giving each pattern the same
+`Pattern::fuzzy(..)` is searched exactly as if those limits had been given to the builder, and a
+total with caps no lower than itself (`edits(1).insertions(1).deletions(1)`) as the total it is.
+Limits that differ from pattern to pattern are read at every node along the way. The matches are
+right either way, but one budget for all patterns is the faster search (see
+[How It Works](../reference/internals.md#why-it-stays-fast)).
 
 ## Several limit settings over one automaton: profiles
 

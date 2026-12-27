@@ -29,8 +29,10 @@ clean.
 ## Guard against pathological input
 
 Combining a high edit budget with a low threshold is the classic slow case. Add
-[`auto_beam`](bounding.md) (keeps common cases exact) or an explicit `beam_width` when limits are high
-and thresholds low, especially for untrusted input.
+[`auto_beam`](bounding.md) (keeps the results of common cases exact) or an explicit `beam_width` when
+limits are high and thresholds low, especially for untrusted input. Either one
+[costs ordinary searches](bounding.md#what-a-beam-costs) the completion bound, so do not add a beam
+to a workload that has no pathological case to guard against.
 
 ## Reach for the specialized paths when they fit
 
@@ -42,12 +44,18 @@ and thresholds low, especially for untrusted input.
 ## Memory footprint
 
 The compiled automaton is immutable and shared by reference (`&FuzzyAhoCorasick`) — build it once and
-query it from as many threads as you like without copying it. Each search allocates only bounded,
-transient per-call state (the BFS frontier, a visited-set for state dedup, and a best-match-per-span
+query it from as many threads as you like without copying it. Each search works in bounded,
+transient state of its own (the BFS frontier, a visited-set for state dedup, and a best-match-per-span
 map). That state scales with the **haystack length and match density**, not with the automaton's
 pattern count, so per-query memory stays flat even for automata with millions of patterns. This makes
 the engine cheap to fan out across many concurrent queries: the resident footprint is the one shared
 automaton plus a small, bounded slice per in-flight search.
+
+A thread keeps the buffers of its last search for its next one — the frontier queue, the visited-set,
+the haystack laid out by grapheme, and what filling the completion bound's table works in — instead
+of asking the allocator for them every time, which for a search of a few patterns in a line was a
+tenth of its time. Buffers that a long haystack or a heavy search made large are given back at once;
+what stays is at most about a megabyte per thread that has searched, until the thread ends.
 
 ## Size expectations
 

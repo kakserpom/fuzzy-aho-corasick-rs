@@ -1,7 +1,8 @@
 # Bounding Worst-Case Work
 
 The core search is **exact**: it explores every viable edit path and returns the best match for each
-span. Built-in pruning (edit limits, the threshold, and per-node ceilings) keeps this fast for typical
+span. Built-in pruning (edit limits, the threshold, per-node ceilings and the
+[completion bound](../reference/internals.md#why-it-stays-fast)) keeps this fast for typical
 inputs. But combining a **high edit budget** with a **low threshold** can explode the state space — a
 lot of insertion/deletion paths become viable while yielding few if any extra matches. Two knobs bound
 that.
@@ -27,7 +28,8 @@ let engine = FuzzyAhoCorasickBuilder::new()
 `auto_beam` is a safety valve rather than an always-on approximation. The search runs the **exact**
 unlimited exploration until it has expanded more than `budget` states (counted across all start
 positions); only then does it beam the frontier to `width` for the remainder. Ordinary searches never
-approach `budget`, so they stay **exact and unaffected** — only genuine blow-ups get capped.
+approach `budget`, so their **results** are those of the exact search — only genuine blow-ups get
+capped. Their speed is another matter: see [what a beam costs](#what-a-beam-costs).
 
 ```rust
 use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits};
@@ -41,14 +43,36 @@ let engine = FuzzyAhoCorasickBuilder::new()
 
 An explicit `beam_width` always takes precedence over `auto_beam`.
 
+## What a beam costs
+
+A beam chooses among the states of the frontier, so the exact search's two strongest prunings stand
+aside for it: the completion bound is not used at all, and a state is held to its node's ceiling
+when it is expanded rather than before it is queued (see
+[How It Works](../reference/internals.md#why-it-stays-fast)). That holds for `auto_beam` from the
+first state of a search, not only once its budget is spent, and it weighs most on searches of two
+edits or more, which are the ones the completion bound is for.
+
+For a search that would never have needed a cap this is a plain loss. In the crate's own benchmark
+— six patterns under four edits at a threshold of 0.5, in a haystack of 160 letters — neither
+`beam_width(500)` nor `auto_beam(200_000, 100)` ever cuts the frontier, so all three settings find
+the same matches, and the two with a beam take more than four times as long:
+
+| One search | no beam | `beam_width(500)` | `auto_beam(200_000, 100)` |
+| --- | ---: | ---: | ---: |
+| Apple M5 | 53 µs | 230 µs | 230 µs |
+| AMD Zen 4 (EPYC 9554) | 140 µs | 610 µs | 600 µs |
+
+So a beam is a bound on the worst case, not a way to make ordinary searches faster. Measure with
+your own patterns and text before adding one.
+
 ## Which to choose
 
-- **Neither** — the default. Correct and fast for reasonable limits/thresholds. Start here.
-- **`auto_beam`** — the recommended safety net for untrusted or highly variable input: exact in the
-  common case, bounded in the pathological one. Set `budget` generously (hundreds of thousands) so
-  real searches never trip it.
+- **Neither** — the default. Correct, and the fastest for reasonable limits/thresholds. Start here.
+- **`auto_beam`** — the safety net for untrusted or highly variable input: exact results in the
+  common case, bounded work in the pathological one, at [the price above](#what-a-beam-costs) for
+  every search. Set `budget` generously (hundreds of thousands) so real searches never trip it.
 - **`beam_width`** — when you *always* run with aggressive limits and want a hard, predictable bound
-  every time, accepting that some low-ranked fuzzy matches may be missed.
+  every time, accepting that some low-ranked fuzzy matches may be missed. It carries the same price.
 
 If a search is unexpectedly slow, you are almost always combining a high edit budget with a low
 threshold. Raising the threshold or tightening [limits](../building/builder.md) is the first fix;

@@ -152,7 +152,14 @@ same limits returns them in another order.
 
 - `FuzzyLimits::edits` says that a per-type cap set beside it holds too, which it always did.
 - The book's page on the internals describes the completion bound that took the place of the
-  letters bound in 0.8.5.
+  letters bound in 0.8.5, and what has changed in it and around it since.
+- The book's page on bounding says what a beam costs. With `beam_width` or `auto_beam` set the
+  completion bound is not used and a state is held to its ceiling only when it is expanded --
+  under `auto_beam` from the first state, not once its budget is spent -- so a search that never
+  needed a cap takes longer with one: four times as long in the crate's benchmark of six
+  patterns under four edits. The page said such searches were unaffected.
+- The book says that a thread keeps the buffers of its searches, that limits alike on every
+  pattern are the builder's, and that the order of an unordered result is not specified.
 
 ## [0.8.5] - 2026-12-26
 

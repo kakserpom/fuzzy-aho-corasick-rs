@@ -30,6 +30,10 @@ best-scoring match for each distinct `(start, end, pattern)` span, unordered and
 the fastest result to build. Everything else is that primitive plus an order and/or an overlap
 resolver, which **compose** independently.
 
+The order of an unordered result is not specified: it is the order the search came by its matches,
+and it can change from one version of the crate to the next. Pick an order wherever the order
+matters.
+
 ### Order (`SearchOptions::order`, an [`Order`])
 
 | Setter | `Order` | Ranking |
