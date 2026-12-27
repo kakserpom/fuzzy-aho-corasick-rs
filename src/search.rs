@@ -420,35 +420,104 @@ impl FuzzyAhoCorasick {
         );
         // Two, three and four insertions.
         let insertions = [insertion * 2.0, insertion * 3.0, insertion * 4.0];
-        // Per letter of the automaton, what taking it for each grapheme of the text costs
-        // (infinity where the two are too unlike to be substituted), and where the text has it.
-        let mut taken = vec![0f32; letters.len() * columns];
-        let mut found: Vec<u32> = Vec::new();
-        let mut found_from: Vec<u32> = Vec::with_capacity(letters.len() + 1);
-        for (row, &letter) in taken.chunks_exact_mut(columns).zip(letters.iter()) {
-            found_from.push(found.len() as u32);
-            for (j, (cost, &ch)) in row.iter_mut().zip(text_chars).enumerate() {
-                *cost = if letter == ch {
-                    found.push(j as u32);
-                    0.0
-                } else {
-                    let similarity = similarity_of(self.similarity, letter, ch);
-                    if similarity < self.min_symbol_similarity {
-                        f32::INFINITY
-                    } else {
-                        self.penalties.substitution * (1.0 - similarity) * BOUND_COST_MARGIN
+        // (What a fill works in is kept from one to the next: see `FillScratch`.)
+        let mut scratch = FILL_SCRATCH.with(std::cell::Cell::take);
+        let FillScratch {
+            found,
+            found_from,
+            taken,
+            wanted,
+            kinds,
+            kind_at,
+            kind_slots,
+            letter_of_kind,
+            of_kind,
+        } = &mut scratch;
+        // The distinct graphemes of the text, numbered as they are met, and which each position
+        // has: a text has few beside its length (a name a dozen, a page three), and what a
+        // letter of the automaton is to a grapheme is then worked out once for each.
+        kinds.clear();
+        kind_at.clear();
+        kind_slots.clear();
+        kind_slots.resize(64, 0);
+        for &ch in text_chars {
+            // Half full at most: a slot holds one more than a kind's number, or `0`.
+            if kinds.len() * 2 >= kind_slots.len() {
+                let longer = kind_slots.len() * 2;
+                kind_slots.clear();
+                kind_slots.resize(longer, 0);
+                for (kind, &ch) in kinds.iter().enumerate() {
+                    let mut slot = kind_slot(ch, longer);
+                    while kind_slots[slot] != 0 {
+                        slot = (slot + 1) & (longer - 1);
                     }
-                };
+                    kind_slots[slot] = kind as u32 + 1;
+                }
+            }
+            let mask = kind_slots.len() - 1;
+            let mut slot = kind_slot(ch, kind_slots.len());
+            let kind = loop {
+                match kind_slots[slot] {
+                    0 => {
+                        kinds.push(ch);
+                        kind_slots[slot] = kinds.len() as u32;
+                        break kinds.len() as u32 - 1;
+                    }
+                    held if kinds[held as usize - 1] == ch => break held - 1,
+                    _ => slot = (slot + 1) & mask,
+                }
+            };
+            kind_at.push(kind);
+        }
+        // Which letter of the automaton each is, if any: by its code if it has one below 128,
+        // among the letters if not.
+        let mut by_code = [u32::MAX; 128];
+        for (letter, &ch) in letters.iter().enumerate() {
+            if let Some(slot) = by_code.get_mut(ch as usize) {
+                *slot = letter as u32;
             }
         }
-        found_from.push(found.len() as u32);
+        letter_of_kind.clear();
+        letter_of_kind.extend(kinds.iter().map(|&ch| {
+            match by_code.get(ch as usize) {
+                Some(&letter) => letter,
+                None => letters
+                    .iter()
+                    .position(|&letter| letter == ch)
+                    .map_or(u32::MAX, |letter| letter as u32),
+            }
+        }));
+        // Where the text has each letter, a letter's positions together and in order. First
+        // how many of each, a letter's count where the next letter's positions will start;
+        // then, from the text's end, each position before the last put for its letter.
+        found_from.clear();
+        found_from.resize(letters.len() + 1, 0);
+        for &kind in kind_at.iter() {
+            if let Some(count) = found_from.get_mut(letter_of_kind[kind as usize] as usize) {
+                *count += 1;
+            }
+        }
+        let mut in_all = 0;
+        for end in found_from.iter_mut() {
+            in_all += *end;
+            *end = in_all;
+        }
+        found.clear();
+        found.resize(in_all as usize, 0);
+        for (j, &kind) in kind_at.iter().enumerate().rev() {
+            if let Some(start) = found_from.get_mut(letter_of_kind[kind as usize] as usize) {
+                *start -= 1;
+                found[*start as usize] = j as u32;
+            }
+        }
+        let (found, found_from) = (&*found, &*found_from);
         // The nodes a state within the edit limits can be at, where that is told cheaply. A
         // table stopped short of the text's end takes all of them: at its last position a node
         // stands for what its children afford past it.
         let reached = if cut_short {
             None
         } else {
-            reachable(plan, &found, &found_from, len, profile)
+            reachable(plan, found, found_from, len, profile)
         };
         // Those have a row each, the others share one that affords nothing: no state completes
         // a match from them. A child's row comes before its parent's, and that one first of
@@ -467,6 +536,73 @@ impl FuzzyAhoCorasick {
                 row_of[node as usize] = ((rows - nth) * columns) as u32;
             }
         }
+        // Per letter of the automaton, what taking it for each grapheme of the text costs
+        // (infinity where the two are too unlike to be substituted): for the letters into the
+        // children of the nodes whose rows are filled, which of a table of few rows are few.
+        // It was as much to work out for every letter as all the rows of a small automaton.
+        taken.clear();
+        taken.resize(letters.len() * columns, 0.0);
+        let mut cost_of = |letter: char, row: &mut [f32]| {
+            let apart = |similarity: f32| {
+                if similarity < self.min_symbol_similarity {
+                    f32::INFINITY
+                } else {
+                    self.penalties.substitution * (1.0 - similarity) * BOUND_COST_MARGIN
+                }
+            };
+            // To each kind of grapheme the text has, then to each position by its kind. (A row
+            // of the similarities at a time where the letter has one: the lookup is a load.)
+            of_kind.clear();
+            if let Some(similarities) = self.similarity.of_ascii(letter) {
+                of_kind.extend(kinds.iter().map(|&ch| {
+                    let similarity = match similarities.get(ch as usize) {
+                        Some(&similarity) => similarity,
+                        None => similarity_of(self.similarity, letter, ch),
+                    };
+                    if letter == ch { 0.0 } else { apart(similarity) }
+                }));
+            } else {
+                of_kind.extend(kinds.iter().map(|&ch| {
+                    if letter == ch {
+                        0.0
+                    } else {
+                        apart(similarity_of(self.similarity, letter, ch))
+                    }
+                }));
+            }
+            for (cost, &kind) in row.iter_mut().zip(kind_at.iter()) {
+                *cost = of_kind[kind as usize];
+            }
+        };
+        match &reached {
+            Some(reached) => {
+                wanted.clear();
+                wanted.resize(letters.len(), false);
+                for &node in reached {
+                    let node = node as usize;
+                    for child in plan.nodes[node].first_child..plan.nodes[node + 1].first_child {
+                        wanted[plan.nodes[child as usize].letter as usize] = true;
+                    }
+                }
+                for ((row, &letter), _) in taken
+                    .chunks_exact_mut(columns)
+                    .zip(letters.iter())
+                    .zip(wanted.iter())
+                    .filter(|&(_, &wanted)| wanted)
+                {
+                    cost_of(letter, row);
+                }
+            }
+            None => {
+                for (row, &letter) in taken.chunks_exact_mut(columns).zip(letters.iter()) {
+                    cost_of(letter, row);
+                }
+            }
+        }
+        // (Read from here on, and by the slice: not through what holds it from fill to fill.)
+        let taken: &[f32] = taken;
+        #[cfg(test)]
+        let wanted: &[bool] = wanted;
         let top = rows * columns;
         let mut slack: Vec<f32> = vec![0.0; (rows + 1) * columns];
         slack[..columns].fill(f32::NEG_INFINITY);
@@ -494,6 +630,11 @@ impl FuzzyAhoCorasick {
                 row.fill(node.own_len - node.own_over_weight * similarity_threshold);
                 for c in children {
                     let letter = plan.nodes[c].letter as usize;
+                    #[cfg(test)]
+                    assert!(
+                        reached.is_none() || wanted[letter],
+                        "the letter into a child of a node filled has its costs worked out"
+                    );
                     let cost = &taken[letter * columns..(letter + 1) * columns];
                     let child = &below[row_at!(c)..][..columns];
                     for (((best, &here), &next), &cost) in
@@ -559,6 +700,12 @@ impl FuzzyAhoCorasick {
                 }
             }
         }
+        // (Not what a text of a hundred thousand letters took: that is handed back.)
+        if scratch.taken.capacity() <= FILL_SCRATCH_KEPT
+            && scratch.kind_at.capacity() <= FILL_SCRATCH_KEPT
+        {
+            FILL_SCRATCH.with(|kept| kept.set(scratch));
+        }
         Some(CompletionBound {
             slack,
             row_of,
@@ -572,6 +719,53 @@ impl FuzzyAhoCorasick {
             },
         })
     }
+}
+
+/// What a fill of the bound's table works in and keeps nothing of: where the text has each
+/// letter, what each letter costs at each position, the letters wanted. A fill of a small
+/// automaton is a microsecond, and to ask the allocator for each of these and hand it back
+/// was a fifth of that; so a thread keeps them, as long as the longest it has filled -- up to
+/// [`FILL_SCRATCH_KEPT`].
+#[derive(Default)]
+struct FillScratch {
+    found: Vec<u32>,
+    found_from: Vec<u32>,
+    taken: Vec<f32>,
+    wanted: Vec<bool>,
+    /// The distinct graphemes of the text; which of them each position has; where each is
+    /// looked up by its code (see `kind_slot`); which letter of the automaton each is; and
+    /// what the letter in hand costs taken for each.
+    kinds: Vec<char>,
+    kind_at: Vec<u32>,
+    kind_slots: Vec<u32>,
+    letter_of_kind: Vec<u32>,
+    of_kind: Vec<f32>,
+}
+
+/// Where a grapheme is looked for first among `slots` of them, a power of two: by the top bits
+/// of its code multiplied, which mixes upwards.
+fn kind_slot(ch: char, slots: usize) -> usize {
+    ((ch as u32).wrapping_mul(0x9E37_79B1) >> (u32::BITS - slots.trailing_zeros())) as usize
+}
+
+/// The longest a list of [`FillScratch`] is kept at, in what it holds: a quarter of a megabyte
+/// of costs, some thirty letters of an automaton at two thousand positions of a text.
+const FILL_SCRATCH_KEPT: usize = 1 << 16;
+
+thread_local! {
+    static FILL_SCRATCH: std::cell::Cell<FillScratch> = const {
+        std::cell::Cell::new(FillScratch {
+            found: Vec::new(),
+            found_from: Vec::new(),
+            taken: Vec::new(),
+            wanted: Vec::new(),
+            kinds: Vec::new(),
+            kind_at: Vec::new(),
+            kind_slots: Vec::new(),
+            letter_of_kind: Vec::new(),
+            of_kind: Vec::new(),
+        })
+    };
 }
 
 /// The nodes of an automaton small enough that what [`reachable`] costs whatever it finds --

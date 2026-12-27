@@ -3214,3 +3214,48 @@ fn insertions_in_a_row_keep_the_nodes_on_their_path() {
         }
     }
 }
+
+/// A text of more kinds of grapheme than the table they are numbered in starts with (see
+/// `FillScratch`), most of them no letter of the automaton and half of them outside ASCII:
+/// each is told apart, and the patterns are found where they are with the edits they take.
+#[test]
+fn a_text_of_many_kinds_of_grapheme_is_searched_as_any() {
+    use crate::search::BOUND_FILLS;
+    let filler: String = ('!'..='~')
+        .filter(|c| !c.is_ascii_alphabetic())
+        .chain('а'..='я')
+        .chain('α'..='ω')
+        .collect();
+    assert!(filler.chars().count() > 80);
+    for (patterns, written) in [
+        (["приветствие", "мирный"], ["привтствие", "миирный"]),
+        (["greetings", "worlds"], ["greeings", "wxrlds"]),
+    ] {
+        let engine = FuzzyAhoCorasickBuilder::new()
+            .fuzzy(FuzzyLimits::new().edits(2))
+            .build(patterns);
+        let text = format!("{filler} {} {filler} {} {filler}", written[0], written[1]);
+        BOUND_FILLS.with(|fills| fills.set(0));
+        let found = engine
+            .search(&text, &SearchOptions::new().threshold(0.6))
+            .unwrap();
+        assert!(
+            BOUND_FILLS.with(std::cell::Cell::get) > 0,
+            "no table for {patterns:?}"
+        );
+        for (pattern, written) in patterns.iter().zip(written) {
+            let at = text.find(&format!(" {written} ")).unwrap() + 1;
+            assert!(
+                found.iter().any(|m| m.pattern.pattern == *pattern
+                    && m.start == at
+                    && m.end == at + written.len()
+                    && m.edits == 1),
+                "{pattern:?} as {written:?}: {:?}",
+                found
+                    .iter()
+                    .map(|m| (&m.pattern.pattern, m.start, m.end, m.edits))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}

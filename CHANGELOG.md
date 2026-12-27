@@ -75,6 +75,17 @@ same limits returns them in another order.
   when it is built. Dictionaries of 300 to 3,000 such surnames are searched a further
   1.3-1.6x faster; one of words of three or four letters, which are within reach whole, as
   before.
+- **What a letter costs at each position is worked out for the letters wanted, by the kinds of
+  grapheme the text has.** Before any row of the table, every letter of the automaton had its
+  cost worked out at every position of the text, and where the text has it found by going
+  over the text for each: as much as all the rows of a small automaton, and for a table of
+  few rows several times them. The positions of the letters are now found in one pass over
+  the text; the costs are worked out for the letters into the children of the rows filled,
+  once for each distinct grapheme of the text -- a name has a dozen, a page a few dozen --
+  and laid out by position; and what a fill works in is kept by the thread from one fill to
+  the next. Four patterns under two edits are searched 1.3x faster, a small automaton under
+  strict limits 1.1x, a text of a thousand letters 1.1x; an automaton whose table has a row
+  for every node, 1% slower.
 - **A table of few rows waits for a window that is heavy.** Under loose per-type limits it was
   filled before the first state whatever the text, by passes over the nodes within reach:
   20,000 surnames took a third of a millisecond to search one letter in, for the three hundred

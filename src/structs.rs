@@ -80,6 +80,13 @@ impl Similarity {
         max
     }
 
+    /// The similarities of an ASCII `a` to each ASCII `char`, by its code: what [`get`](Self::get)
+    /// returns for them. `None` for any other `a`.
+    #[inline]
+    pub(crate) fn of_ascii(&self, a: char) -> Option<&[f32; 128]> {
+        self.ascii_table.get(a as usize)
+    }
+
     /// Get similarity between two characters.
     /// Uses fast ASCII lookup when possible, falls back to hashmap for non-ASCII.
     #[inline]
