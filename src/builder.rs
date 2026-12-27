@@ -590,46 +590,6 @@ impl FuzzyAhoCorasickBuilder {
         }
         drop(output_from);
 
-        // build failure links...
-        // Whether any node ends with a pattern of its own after at least one failure step, i.e.
-        // whether some pattern is a proper suffix of another. The walk below visits nodes in
-        // increasing depth (their numbering), and a failure target is always shallower than the
-        // node pointing at it -- so `inherits[fallback]` is settled by the time it is needed.
-        let mut inherits = vec![false; node_count];
-        let mut has_suffix_patterns = false;
-        for current in 1..node_count {
-            for next in children_of(current) {
-                let g = edge_grapheme[next];
-                let mut fail = nodes[current].fail;
-                let fallback = loop {
-                    if let Some(child) = find_child(fail, g) {
-                        break child;
-                    }
-                    if fail == 0 {
-                        break 0;
-                    }
-                    fail = nodes[fail as usize].fail;
-                };
-                nodes[next].fail = fallback;
-
-                // NB: a node's `output` deliberately holds only the patterns that end *at* that
-                // node — not the ones it inherits along this failure link. The fuzzy search reports
-                // `output` at the span its walk consumed, which is only correct for a pattern whose
-                // own graphemes end there; an inherited one is a suffix of what the walk consumed
-                // and would be reported at the wrong span, with the walk's penalties rather than its
-                // own alignment. (It is also never the only way to find that match: the search
-                // restarts at every start position, so the pattern's own window finds it.)
-                //
-                // The exact single-pass scan still needs the inherited set, and gets it by walking
-                // the failure chain from the reached state — the classic output-link traversal.
-                let inherits_here =
-                    !nodes[fallback as usize].output.is_empty() || inherits[fallback as usize];
-                inherits[next] = inherits_here;
-                has_suffix_patterns |= inherits_here;
-            }
-        }
-        drop(inherits);
-
         // The engine-wide limits are exactly what the caller set. Nothing is derived from the
         // patterns here: the reason this once was, to stop a walk being blocked at a node no pattern
         // ends, is now handled properly by the per-node union above, which covers every pattern a
@@ -663,6 +623,53 @@ impl FuzzyAhoCorasickBuilder {
             ));
         }
         drop(paths);
+
+        // The failure links, and whether any node ends with a pattern of its own after at least
+        // one failure step, i.e. whether some pattern is a proper suffix of another. The walk
+        // below visits nodes in increasing depth (their numbering), and a failure target is
+        // always shallower than the node pointing at it -- so `inherits[fallback]` is settled
+        // by the time it is needed.
+        //
+        // Only the exact scan reads them (`search_exact`), and a search takes it under a profile
+        // that allows no edit at all: an automaton with no such profile is never searched that
+        // way, and is spared the pass -- a sixth of what building a few hundred patterns costs.
+        let mut has_suffix_patterns = false;
+        if profiles.iter().any(|profile| profile.max_edits_fast == 0) {
+            let mut inherits = vec![false; node_count];
+            for current in 1..node_count {
+                for next in children_of(current) {
+                    let g = edge_grapheme[next];
+                    let mut fail = nodes[current].fail;
+                    let fallback = loop {
+                        if let Some(child) = find_child(fail, g) {
+                            break child;
+                        }
+                        if fail == 0 {
+                            break 0;
+                        }
+                        fail = nodes[fail as usize].fail;
+                    };
+                    nodes[next].fail = fallback;
+
+                    // NB: a node's `output` deliberately holds only the patterns that end *at*
+                    // that node — not the ones it inherits along this failure link. The fuzzy
+                    // search reports `output` at the span its walk consumed, which is only
+                    // correct for a pattern whose own graphemes end there; an inherited one is a
+                    // suffix of what the walk consumed and would be reported at the wrong span,
+                    // with the walk's penalties rather than its own alignment. (It is also never
+                    // the only way to find that match: the search restarts at every start
+                    // position, so the pattern's own window finds it.)
+                    //
+                    // The exact single-pass scan still needs the inherited set, and gets it by
+                    // walking the failure chain from the reached state — the classic output-link
+                    // traversal.
+                    let inherits_here =
+                        !nodes[fallback as usize].output.is_empty() || inherits[fallback as usize];
+                    inherits[next] = inherits_here;
+                    has_suffix_patterns |= inherits_here;
+                }
+            }
+        }
 
         // The flat edge list the search hot path iterates over, and the map of the edges an edge's
         // `char` does not tell apart: a grapheme of several `char`s, the `char` that stands for

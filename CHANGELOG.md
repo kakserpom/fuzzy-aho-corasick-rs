@@ -48,6 +48,27 @@ same limits returns them in another order.
   nodes for each letter of the text. Surnames under an insertion and a substitution, searched in
   names of 15 to 30 letters: 2.3x faster for 300 of them (2,300 nodes), 1.2-1.7x for 1,000
   (7,000 nodes), as before for 3,000 and more.
+- **A table filled in the middle of a window is filled sooner, and holds the queue to itself.**
+  Under loose per-type limits an automaton too large beside the text to have its table filled
+  up front has it filled in the first heavy window. That was decided by the states expanded;
+  a state of such a search queues several, and by then five times as many stood in the queue,
+  each to be taken, looked up among the states seen and dropped. It is now decided by the
+  states queued, and those the new table drops are taken out of the queue in one pass.
+  Dictionaries of 300 to 3,000 surnames under an insertion or three, a deletion, a substitution
+  and a swap are searched 1.3-1.4x faster. A text too short to queue that many states is
+  searched without the table, as before.
+- **A table of few rows waits for a window that is heavy.** Under loose per-type limits it was
+  filled before the first state whatever the text, by passes over the nodes within reach:
+  20,000 surnames took a third of a millisecond to search one letter in, for the three hundred
+  states that is. It is now filled once a window has queued a state for every 64 nodes, as a
+  heavy window does at once and a window of a short text never. In those surnames a text of
+  one letter is searched 1,100x faster, of two 85x, of three 6x; of four 6% slower, where the
+  table is filled after all; longer texts as before.
+- **Failure links are made only for an automaton that can be searched exactly.** Only the
+  exact scan reads them, and a search takes it under a profile that allows no edit: an
+  automaton with no such profile was given them all the same, a sixth of what building a few
+  hundred patterns costs. A `SharedSearch`, which builds one automaton a search, takes 1.03x
+  less time.
 - **`SharedSearch` keeps the patterns it searches in a table of its own.** A pattern is looked up
   for every automaton that holds it, twice: when the patterns are gathered and when an automaton
   takes its matches. Those were two maps of the standard library, the second owning a `String` a

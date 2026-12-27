@@ -198,10 +198,19 @@ const BOUND_STRICT_NODES_PER_GRAPHEME: usize = 512;
 /// its windows are projected to take, times this, reach the table's cells. A cell costs about
 /// half a nanosecond to fill and a state tens of them.
 const BOUND_STATES_PER_CELL: usize = 32;
-/// And, on the limits path, in the middle of a window, once the states the search has expanded
+/// And, on the limits path, in the middle of a window, once the states the search has queued
 /// without the table, times this, reach its cells: early enough to save most of a heavy first
-/// window.
-const BOUND_SPENT_PER_CELL: usize = 256;
+/// window. Queued, not expanded: without the table to hold them to, a state of a loose search
+/// queues several, and by the time as many were expanded as the table is worth, five times as
+/// many stood in the queue, to be taken and dropped one by one. (Under limits the table drops
+/// little under -- see `worth` in `search_unsorted_impl` -- it is the states expanded: there a
+/// state queues about one, and the table is not to be filled for the first few of a window.)
+const BOUND_QUEUED_PER_CELL: usize = 256;
+/// A table of few rows (`reachable`) costs by the nodes its passes go over, not by its cells,
+/// and is filled once the states queued, times this, reach the automaton's nodes: a heavy
+/// window queues that many at once (and on 20,000 surnames 1% more states are expanded than
+/// with the table from the start), a window of a text of three letters never does.
+const BOUND_NODES_PER_QUEUED: usize = 64;
 /// Nor more cells than this (16 MiB of them), whatever the search: the table is per search, and
 /// searches may run in parallel. An automaton of 100k nodes and a text of 15 letters take 1.6M.
 /// A text too long for that has the table filled for a stretch of it at a time.
@@ -217,6 +226,11 @@ const BOUND_SLACK: f32 = 1e-4;
 thread_local! {
     /// How many bound tables this thread's searches have filled.
     pub(crate) static BOUND_FILLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many of the tables filled were of the rows a state can be at only.
+    pub(crate) static BOUND_SPARSE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many queued states this thread's searches have dropped by a table filled in the
+    /// middle of a window.
+    pub(crate) static BOUND_SIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The positions a table covers and its margin, in place of those a search works out: a
     /// test's way to have a short text take several tables.
     pub(crate) static BOUND_STRETCH: std::cell::Cell<Option<(usize, usize)>> =
@@ -443,6 +457,8 @@ impl FuzzyAhoCorasick {
         // made, is what keeps a table of few rows from costing as much as the automaton is
         // large.
         let rows = reached.as_ref().map_or(self.nodes.len(), Vec::len);
+        #[cfg(test)]
+        BOUND_SPARSE.with(|sparse| sparse.set(sparse.get() + u64::from(reached.is_some())));
         debug_assert!(u32::try_from((rows + 1) * columns).is_ok());
         let mut row_of: Vec<u32> = Vec::new();
         if let Some(reached) = &reached {
@@ -1993,7 +2009,14 @@ impl FuzzyAhoCorasick {
                 .fill_plan()
                 .is_some_and(|plan| shallow(plan, profile).is_some());
         let mut bound_pending = fillable && (worth || bound_cells <= BOUND_SMALL_CELLS || few_rows);
-        if bound_pending && (few_rows || trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len())
+        // Not waited with -- but for the limits path under limits loose enough for a state to
+        // queue several. There a window that is heavy has the table within its first states
+        // (`BOUND_NODES_PER_QUEUED`), and a text of a letter or two, whose windows are not, is
+        // spared the passes over an automaton it hardly enters: 20,000 surnames took a third
+        // of a millisecond to search a single letter in, for the three hundred states that is.
+        let rows_at_once = few_rows && !(limits_path && worth);
+        if bound_pending
+            && (rows_at_once || trie.len() <= BOUND_NODES_PER_GRAPHEME * text_chars.len())
         {
             bound = fill_bound!(0);
             bound_pending = false;
@@ -2053,13 +2076,18 @@ impl FuzzyAhoCorasick {
             if bound.as_ref().is_some_and(|bound| start >= bound.until) {
                 bound = fill_bound!(start);
             }
-            // On the limits path, a window that turns out to expand enough states to pay for the
+            // On the limits path, a window that turns out to queue enough states to pay for the
             // table on its own is not left to finish without it: the table is filled where the
             // search is, and the search goes on with it. What the table drops could not have
-            // matched, so the states queued so far stand.
+            // matched, so the states expanded so far stand, and those still queued are held to
+            // it there and then.
             let mut fill_at = if bound_pending {
-                (bound_cells.min(BOUND_MAX_CELLS) / BOUND_SPENT_PER_CELL)
-                    .saturating_sub(unbounded_states)
+                let queued = if few_rows {
+                    trie.len() / BOUND_NODES_PER_QUEUED
+                } else {
+                    bound_cells.min(BOUND_MAX_CELLS) / BOUND_QUEUED_PER_CELL
+                };
+                queued.saturating_sub(unbounded_states)
             } else {
                 usize::MAX
             };
@@ -2113,6 +2141,27 @@ impl FuzzyAhoCorasick {
                         visited.next_window();
                     }
                 }
+                if resume && bounded {
+                    // The table has just been filled in the middle of this window. The states
+                    // queued without it are held to it here, in one pass, and those it drops
+                    // go no further: taken one at a time, each was first looked up among the
+                    // states seen -- and put among them -- only to be dropped. (None of them
+                    // is missed there: a state of the same key that is no better is dropped by
+                    // the table as they are.)
+                    let mut kept = q_idx;
+                    for at in q_idx..queue.len() {
+                        let state = &queue[at];
+                        if affordable!(state.node, state.penalties, state.j) {
+                            queue.swap(kept, at);
+                            kept += 1;
+                        }
+                    }
+                    #[cfg(test)]
+                    BOUND_SIFTED.with(|sifted| {
+                        sifted.set(sifted.get() + (queue.len() - kept) as u64);
+                    });
+                    queue.truncate(kept);
+                }
                 let start = start as u32;
                 // Every state in this window starts its span here, so the span's start byte offset is
                 // fixed for the window: computed once instead of per reporting state. The old code
@@ -2132,7 +2181,7 @@ impl FuzzyAhoCorasick {
                     q_idx = 0;
                 }
                 while q_idx < queue.len() {
-                    if limits_path && q_idx >= fill_at {
+                    if limits_path && (if worth { queue.len() } else { q_idx }) >= fill_at {
                         bound = fill_bound!(start as usize);
                         bound_pending = false;
                         fill_at = usize::MAX;

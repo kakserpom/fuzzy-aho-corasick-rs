@@ -2928,3 +2928,161 @@ fn strict_limits_fill_the_bound_of_an_automaton_small_beside_the_text() {
         "{found:?}"
     );
 }
+
+/// A table filled in the middle of a window holds the states already queued to itself (the
+/// sift in `search_unsorted_impl`), and the search finds what it finds without: of a few
+/// hundred patterns under loose limits, each matches what it matches searched alone, where
+/// the table is filled before the first state or not at all.
+#[test]
+fn a_table_filled_in_a_window_drops_no_match() {
+    use crate::search::{BOUND_FILLS, BOUND_SIFTED};
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut letter = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        char::from(b'a' + u8::try_from(seed % 9).unwrap())
+    };
+    let mut words: Vec<String> = Vec::new();
+    while words.len() < 300 {
+        let word: String = (0..6 + words.len() % 4).map(|_| letter()).collect();
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    // Limits that differ by the pattern, so that they are the patterns' and not the engine's.
+    let limits = |at: usize| {
+        let limits = FuzzyLimits::new()
+            .insertions(2)
+            .deletions(1)
+            .substitutions(1);
+        if at % 2 == 0 { limits.swaps(1) } else { limits }
+    };
+    let pattern = |at: usize| Pattern::from(words[at].as_str()).fuzzy(limits(at));
+    let together = FuzzyAhoCorasickBuilder::new().build((0..words.len()).map(pattern));
+    let options = SearchOptions::new().threshold(0.6);
+    let text = format!("{} {}x{}", &words[7][1..], &words[20][..3], &words[20][3..]);
+
+    BOUND_FILLS.with(|fills| fills.set(0));
+    BOUND_SIFTED.with(|sifted| sifted.set(0));
+    let found = together.search(&text, &options).unwrap();
+    assert!(
+        BOUND_FILLS.with(std::cell::Cell::get) > 0 && BOUND_SIFTED.with(std::cell::Cell::get) > 0,
+        "no table was filled in a window with states queued, so this proved nothing"
+    );
+    let key = |m: &crate::FuzzyMatch| (m.start, m.end, m.edits, m.similarity.to_bits());
+    let mut matches = 0;
+    for (at, word) in words.iter().enumerate() {
+        let alone = FuzzyAhoCorasickBuilder::new().build([pattern(at)]);
+        let mut expected: Vec<_> = alone
+            .search(&text, &options)
+            .unwrap()
+            .iter()
+            .map(key)
+            .collect();
+        let mut got: Vec<_> = found
+            .iter()
+            .filter(|m| m.pattern_index == at)
+            .map(key)
+            .collect();
+        expected.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, expected, "{word:?} in {text:?}");
+        matches += got.len();
+    }
+    assert!(matches >= 2, "{matches} matches");
+}
+
+/// Failure links are made for an automaton that has a profile with no edit in it, whichever
+/// it is: the exact scan such a profile is searched by finds a pattern that ends another.
+#[test]
+fn an_exact_profile_beside_a_fuzzy_one_finds_a_pattern_that_ends_another() {
+    let mut builder = FuzzyAhoCorasickBuilder::new().fuzzy(FuzzyLimits::new().edits(1));
+    let exact = builder.profile(|_| None);
+    let engine = builder.build(["abcd", "cd", "bcd"]);
+    let spans = |profile| {
+        let options = SearchOptions::new().threshold(0.99).profile(profile);
+        let mut spans: Vec<_> = engine
+            .search("xabcdx", &options)
+            .unwrap()
+            .iter()
+            .filter(|m| m.edits == 0)
+            .map(|m| (m.pattern.pattern.clone(), m.start, m.end))
+            .collect();
+        spans.sort();
+        spans
+    };
+    let all = vec![
+        ("abcd".to_owned(), 1, 5),
+        ("bcd".to_owned(), 2, 5),
+        ("cd".to_owned(), 3, 5),
+    ];
+    assert_eq!(spans(exact), all);
+    assert_eq!(spans(crate::ProfileId::DEFAULT), all);
+}
+
+/// A table of few rows is not filled for a text whose windows queue next to nothing -- two
+/// letters, in an automaton of thousands of nodes -- and is for a text whose windows do; what
+/// is found is each pattern's own either way.
+#[test]
+fn a_table_of_few_rows_waits_for_a_window_that_is_heavy() {
+    use crate::search::{BOUND_FILLS, BOUND_SPARSE};
+    let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+    let mut letter = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        char::from(b'a' + u8::try_from(seed % 9).unwrap())
+    };
+    let mut words: Vec<String> = Vec::new();
+    while words.len() < 400 {
+        let word: String = (0..12 + words.len() % 3).map(|_| letter()).collect();
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    let limits = |at: usize| {
+        let limits = FuzzyLimits::new()
+            .insertions(2)
+            .deletions(1)
+            .substitutions(1);
+        if at % 2 == 0 { limits.swaps(1) } else { limits }
+    };
+    let pattern = |at: usize| Pattern::from(words[at].as_str()).fuzzy(limits(at));
+    let together = FuzzyAhoCorasickBuilder::new().build((0..words.len()).map(pattern));
+    let options = SearchOptions::new().threshold(0.6);
+    let key = |m: &crate::FuzzyMatch| (m.start, m.end, m.edits, m.similarity.to_bits());
+    let long = format!("{} {}x{}", &words[7][1..], &words[20][..5], &words[20][5..]);
+    for (text, filled) in [("ab", false), (long.as_str(), true)] {
+        BOUND_FILLS.with(|fills| fills.set(0));
+        BOUND_SPARSE.with(|sparse| sparse.set(0));
+        let found = together.search(text, &options).unwrap();
+        assert_eq!(
+            BOUND_FILLS.with(std::cell::Cell::get) > 0,
+            filled,
+            "the table for {text:?}"
+        );
+        // Of few rows where it is filled, or this proved nothing of such a table.
+        assert_eq!(BOUND_SPARSE.with(std::cell::Cell::get) > 0, filled);
+        let mut matches = 0;
+        for (at, word) in words.iter().enumerate() {
+            let alone = FuzzyAhoCorasickBuilder::new().build([pattern(at)]);
+            let mut expected: Vec<_> = alone
+                .search(text, &options)
+                .unwrap()
+                .iter()
+                .map(key)
+                .collect();
+            let mut got: Vec<_> = found
+                .iter()
+                .filter(|m| m.pattern_index == at)
+                .map(key)
+                .collect();
+            expected.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(got, expected, "{word:?} in {text:?}");
+            matches += got.len();
+        }
+        assert_eq!(matches >= 2, filled, "{matches} matches in {text:?}");
+    }
+}
