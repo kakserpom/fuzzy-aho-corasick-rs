@@ -181,6 +181,21 @@ struct Found {
     edits: NumEdits,
 }
 
+impl Found {
+    fn of(m: &FuzzyMatch<'_>) -> Self {
+        Self {
+            start: m.start,
+            end: m.end,
+            similarity: m.similarity,
+            insertions: m.insertions,
+            deletions: m.deletions,
+            substitutions: m.substitutions,
+            swaps: m.swaps,
+            edits: m.edits,
+        }
+    }
+}
+
 /// The settings of an automaton that every match depends on, beside its patterns.
 #[derive(Clone)]
 struct Settings {
@@ -517,34 +532,35 @@ impl<'h> SharedSearch<'h> {
             }
             let count = patterns.len();
             let union = FuzzyAhoCorasickBuilder::with_settings_of(first).build(patterns);
-            let mut all: Vec<(usize, Found)> = union
-                .search_raw(haystack, opts.threshold, ProfileId::DEFAULT)?
-                .iter()
-                .map(|m| {
-                    let found = Found {
-                        start: m.start,
-                        end: m.end,
-                        similarity: m.similarity,
-                        insertions: m.insertions,
-                        deletions: m.deletions,
-                        substitutions: m.substitutions,
-                        swaps: m.swaps,
-                        edits: m.edits,
-                    };
-                    (m.pattern_index, found)
-                })
-                .collect();
+            let found = union.search_raw(haystack, opts.threshold, ProfileId::DEFAULT)?;
             // A pattern's together, and by position, once for every automaton that takes them
-            // (see `matches_for`).
-            all.sort_unstable_by_key(|(pattern, m)| (*pattern, m.start, m.end));
+            // (see `matches_for`). The matches are put where their pattern's go -- its are
+            // counted first -- and what is brought into order is one pattern's few, when they
+            // are not in it: sorting them all by pattern and position was a tenth of the
+            // search for a text a few words long.
             let mut from = vec![0usize; count + 1];
-            for (pattern, _) in &all {
-                from[pattern + 1] += 1;
+            for m in &found {
+                from[m.pattern_index + 1] += 1;
             }
             for pattern in 0..count {
                 from[pattern + 1] += from[pattern];
             }
-            searched.all = all.into_iter().map(|(_, m)| m).collect();
+            let mut next = from.clone();
+            let mut all: Vec<Found> = match found.first() {
+                Some(any) => vec![Found::of(any); found.len()],
+                None => Vec::new(),
+            };
+            for m in &found {
+                all[next[m.pattern_index]] = Found::of(m);
+                next[m.pattern_index] += 1;
+            }
+            for pattern in 0..count {
+                let own = &mut all[from[pattern]..from[pattern + 1]];
+                if !own.is_sorted_by_key(|m| (m.start, m.end)) {
+                    own.sort_unstable_by_key(|m| (m.start, m.end));
+                }
+            }
+            searched.all = all;
             for (entry, place) in searched.entries.iter_mut().zip(place) {
                 if let Some(place) = place {
                     entry.found = from[place]..from[place + 1];

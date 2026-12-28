@@ -20,6 +20,12 @@ find more.
 
 ### Changed
 
+- **`SharedSearch::new` puts the matches by pattern without sorting them all.** What the one
+  search finds was sorted by pattern and position; the matches of each pattern are now counted
+  and put where that pattern's go, and one pattern's few are brought into order of position
+  when they are not in it. The searches an application makes through `SharedSearch`, recorded
+  and replayed, take 1.7% less in `new` on an Apple M5; what an automaton takes is the same.
+
 - **An automatic beam costs nothing until it is spent.** With `auto_beam` set a search was made
   as under a beam from its first state -- no completion bound, a state held to its ceiling only
   when it was expanded, no state walked in place -- for a beam that as a rule never came. It
