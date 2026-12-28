@@ -9,6 +9,15 @@ All notable changes to this project are documented here. The format is based on
 Searches find the same matches, but for one under `auto_beam` that spends its budget: it may
 find more.
 
+### Added
+
+- **`SharedSearch::matches_for_unordered`.** `matches_for` brings an automaton's matches into
+  order of position when the options leave them unsorted, so that the result does not hang on
+  the order of the automaton's patterns. A caller that ranks the matches itself has no use for
+  that order and pays for it at every automaton: `matches_for_unordered` returns the same
+  matches as they are gathered -- pattern by pattern, each pattern's by position. Under options
+  that rank the matches the two calls return the same list.
+
 ### Changed
 
 - **An automatic beam costs nothing until it is spent.** With `auto_beam` set a search was made

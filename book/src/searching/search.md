@@ -137,7 +137,9 @@ The automata must have the same settings — similarity data, penalties, case an
 the symbol-similarity floor — which `SharedSearch::new` checks, failing with
 `SearchError::Unshareable` otherwise. `matches_for` returns `None` for an automaton that was not among
 those searched for. With `Order::Unsorted` the matches come by position (an unsorted search of one
-automaton promises no order). Underneath is [`FuzzyMatches::from_matches`], which assembles a result
+automaton promises no order). A caller that orders the matches itself
+takes them with `matches_for_unordered` — the same matches, pattern by pattern, without the work of
+bringing them into order of position for every automaton. Underneath is [`FuzzyMatches::from_matches`], which assembles a result
 from matches found elsewhere, should a search have to be shared some other way.
 
 This holds for every setting except a **beam**: [`beam_width`](../performance/bounding.md) (and

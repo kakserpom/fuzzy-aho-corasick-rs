@@ -246,7 +246,9 @@ What to know:
 - **Refusals are explicit.** `SharedSearch::new` fails with `SearchError::Unshareable` for an automaton that breaks one
   of the rules above; `matches_for` returns `None` for an automaton that was not among those searched for.
 - **Unsorted results come by position.** With a ranking order the result is the automaton's own, match for match; an
-  unsorted search of one automaton promises no order, so there the two agree as sets.
+  unsorted search of one automaton promises no order, so there the two agree as sets. A caller that orders the
+  matches itself takes them with `matches_for_unordered`: the same matches, pattern by pattern, without the work of
+  bringing them into order of position for every automaton.
 
 `SharedSearch` borrows the haystack and holds no reference to the automata, so it can outlive them or be kept beside
 them. Underneath is `FuzzyMatches::from_matches`, which assembles a result from matches found elsewhere, should you

@@ -571,6 +571,37 @@ impl<'h> SharedSearch<'h> {
     where
         'h: 'a,
     {
+        self.taken_for(automaton, true)
+    }
+
+    /// [`matches_for`](Self::matches_for) without the order it gives matches left
+    /// [unsorted](Order::Unsorted): they come pattern by pattern, in the order of the
+    /// automaton's patterns, each pattern's by position.
+    ///
+    /// For a caller that orders the matches itself: bringing them into order of position is
+    /// work done for every automaton. The matches are the same; under options that rank them
+    /// so is their order, and the two calls do not differ. (Options that leave the matches
+    /// unsorted and resolve overlaps keep of two overlapping matches the one that comes first,
+    /// which here is the earlier pattern's and not the earlier in the text.)
+    #[must_use]
+    pub fn matches_for_unordered<'a>(
+        &self,
+        automaton: &'a FuzzyAhoCorasick,
+    ) -> Option<FuzzyMatches<'a>>
+    where
+        'h: 'a,
+    {
+        self.taken_for(automaton, false)
+    }
+
+    fn taken_for<'a>(
+        &self,
+        automaton: &'a FuzzyAhoCorasick,
+        by_position: bool,
+    ) -> Option<FuzzyMatches<'a>>
+    where
+        'h: 'a,
+    {
         if !self.settings.as_ref()?.same_as(&Settings::of(automaton)) {
             return None;
         }
@@ -606,7 +637,10 @@ impl<'h> SharedSearch<'h> {
         // comparison leaves no two matches equal.) This is done for every automaton, and sorting
         // the matches themselves was most of it, so what is sorted is a word a match: where it
         // starts, where it ends, and its place among those gathered, which is by pattern.
-        let matches: Vec<FuzzyMatch<'a>> = if runs <= 1 || self.order != Order::Unsorted {
+        let matches: Vec<FuzzyMatch<'a>> = if !by_position
+            || runs <= 1
+            || self.order != Order::Unsorted
+        {
             gathered.iter().map(whole).collect()
         } else if haystack.len() < 1 << 16 && u32::try_from(gathered.len()).is_ok() {
             let mut order: Vec<u64> = gathered
@@ -778,6 +812,33 @@ mod tests {
             own.sort_unstable();
             assert_eq!(places, own);
         }
+    }
+
+    /// Taken unordered, the matches are those taken by position, pattern by pattern; under a
+    /// ranking the two are one list.
+    #[test]
+    fn unordered_matches_are_the_same_matches() {
+        let haystack = "petrov ivan ivanov petr ivanova";
+        let engine = fuzzy().build(["ivanov", "petr", "ivan", "petrov"]);
+        let other = fuzzy().build(["sidorov", "ivan"]);
+        let place = |m: &FuzzyMatch| (m.pattern_index, m.start, m.end);
+        let unranked = SearchOptions::new().threshold(0.6);
+        let shared = SharedSearch::new([&engine, &other], haystack, &unranked).unwrap();
+        let by_position = shared.matches_for(&engine).unwrap();
+        let unordered = shared.matches_for_unordered(&engine).unwrap();
+        // By pattern, a pattern's by position; and that is another order.
+        let places: Vec<_> = unordered.iter().map(place).collect();
+        assert!(places.is_sorted());
+        assert_ne!(places, by_position.iter().map(place).collect::<Vec<_>>());
+        let mut sorted = by_position.inner.clone();
+        sorted.sort_by_key(place);
+        assert_eq!(unordered.inner, sorted);
+        let ranked = unranked.sorted();
+        let shared = SharedSearch::new([&engine, &other], haystack, &ranked).unwrap();
+        assert_eq!(
+            shared.matches_for(&engine).unwrap().inner,
+            shared.matches_for_unordered(&engine).unwrap().inner
+        );
     }
 
     #[test]
