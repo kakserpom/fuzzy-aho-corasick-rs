@@ -3379,34 +3379,221 @@ fn the_letters_of_a_full_table_are_worked_out_either_way() {
 }
 
 /// Under a beam every state taken is looked up among those seen, however few its window has
-/// queued: a beam chooses among the states queued, and an automatic one counts them, so they
-/// are to be what they were. With no beam the states of a window this small are not looked
-/// up (`DEDUP_FROM_QUEUED`) -- and each way the pattern is found where it is.
+/// queued: a beam chooses among the states queued, so they are to be what they were. With no
+/// beam the states of a window this small are not looked up (`DEDUP_FROM_QUEUED`) -- nor
+/// under an automatic beam that has not come, which is no beam; the windows left to one that
+/// has are under a beam. Each way the pattern is found where it is.
 #[test]
 fn under_a_beam_the_states_of_a_small_window_are_looked_up() {
     use crate::search::STATES_SEEN_BEFORE;
-    let seen_before = |beamed: fn(FuzzyAhoCorasickBuilder) -> FuzzyAhoCorasickBuilder| {
+    type Beamed = fn(FuzzyAhoCorasickBuilder) -> FuzzyAhoCorasickBuilder;
+    let seen_before = |beamed: Beamed, text: &str| {
         let engine = beamed(FuzzyAhoCorasickBuilder::new().fuzzy(FuzzyLimits::new().edits(2)))
             .build(["abc"]);
         STATES_SEEN_BEFORE.with(|seen| seen.set(0));
         let found = engine
-            .search("abc", &SearchOptions::new().threshold(0.5))
+            .search(text, &SearchOptions::new().threshold(0.5))
             .unwrap();
+        let at = text.find("abc").unwrap();
         assert!(
             found
                 .iter()
-                .any(|m| m.start == 0 && m.end == 3 && m.edits == 0),
-            "the pattern is not found"
+                .any(|m| m.start == at && m.end == at + 3 && m.edits == 0),
+            "the pattern is not found in {text:?}"
         );
         STATES_SEEN_BEFORE.with(std::cell::Cell::get)
     };
-    assert_eq!(seen_before(|builder| builder), 0, "looked up with no beam");
+    for text in ["abc", "xabc"] {
+        assert_eq!(
+            seen_before(|builder| builder, text),
+            0,
+            "looked up with no beam"
+        );
+        assert!(
+            seen_before(|builder| builder.beam_width(1000), text) > 0,
+            "not looked up under a beam"
+        );
+        assert_eq!(
+            seen_before(|builder| builder.auto_beam(1_000_000, 1000), text),
+            0,
+            "looked up under a beam that has not come"
+        );
+    }
+    // The budget is spent by the first window: those after it, where the pattern is, are
+    // under the beam.
     assert!(
-        seen_before(|builder| builder.beam_width(1000)) > 0,
-        "not looked up under a beam"
+        seen_before(|builder| builder.auto_beam(0, 1000), "xabc") > 0,
+        "not looked up under a beam that has come"
     );
+}
+
+/// What a search found, sorted: where each match starts and ends, its pattern, its edits and
+/// its similarity to the bit.
+fn found_sorted(
+    engine: &FuzzyAhoCorasick,
+    text: &str,
+    threshold: f32,
+) -> Vec<(usize, usize, usize, u8, u32)> {
+    let mut found: Vec<_> = engine
+        .search(text, &SearchOptions::new().threshold(threshold))
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m.start,
+                m.end,
+                m.pattern_index,
+                m.edits,
+                m.similarity.to_bits(),
+            )
+        })
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// The patterns, the text and the threshold of the tests of the automatic beam below: three
+/// edits at a low threshold, where a beam of two states loses most of what there is to find.
+const AUTO_BEAM_PATTERNS: [&str; 6] = ["hello", "world", "help", "held", "shell", "yellow"];
+const AUTO_BEAM_TEXT: &str = "hello wxrld and hlp, a shel of yelow helo";
+const AUTO_BEAM_THRESHOLD: f32 = 0.5;
+
+/// An automatic beam whose budget is not spent is no beam: the search is the one an automaton
+/// with none makes -- the same matches in the same order, by the same states, with the
+/// completion bound's table -- and not, as it was, a search without the table and with every
+/// state queued before it is held to its ceiling, four times as long for the caution.
+#[test]
+fn an_automatic_beam_not_spent_is_the_search_with_no_beam() {
+    use crate::search::{BOUND_FILLS, SEARCH_PARTS, STATES_SEEN_BEFORE};
+    let fuzzy = |edits| FuzzyAhoCorasickBuilder::new().fuzzy(FuzzyLimits::new().edits(edits));
+    let counted = |engine: &FuzzyAhoCorasick| {
+        for counter in [&BOUND_FILLS, &SEARCH_PARTS, &STATES_SEEN_BEFORE] {
+            counter.with(|count| count.set(0));
+        }
+        // (As found, in the order found.)
+        let found: Vec<_> = engine
+            .search(
+                AUTO_BEAM_TEXT,
+                &SearchOptions::new().threshold(AUTO_BEAM_THRESHOLD),
+            )
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m.start,
+                    m.end,
+                    m.pattern_index,
+                    m.edits,
+                    m.similarity.to_bits(),
+                )
+            })
+            .collect();
+        (
+            found,
+            BOUND_FILLS.with(std::cell::Cell::get),
+            SEARCH_PARTS.with(std::cell::Cell::get),
+            STATES_SEEN_BEFORE.with(std::cell::Cell::get),
+        )
+    };
+    // One edit, whose states that have made it are walked in place where there is no beam,
+    // and three, which have the table.
+    for edits in [1, 3] {
+        let (plain, fills, parts, seen) = counted(&fuzzy(edits).build(AUTO_BEAM_PATTERNS));
+        assert_eq!(fills > 0, edits == 3, "{edits} edits: the table");
+        assert_eq!(parts, 1);
+        let (unspent, unspent_fills, unspent_parts, unspent_seen) = counted(
+            &fuzzy(edits)
+                .auto_beam(usize::MAX, 2)
+                .build(AUTO_BEAM_PATTERNS),
+        );
+        assert_eq!(
+            unspent, plain,
+            "{edits} edits: other matches, or in another order"
+        );
+        assert_eq!(unspent_fills, fills, "{edits} edits: the table");
+        assert_eq!(unspent_parts, 1, "{edits} edits: a search in parts");
+        assert_eq!(unspent_seen, seen, "{edits} edits: other states");
+    }
+}
+
+/// An automatic beam whose budget is spent leaves the windows that remain to the beam: what
+/// the search finds is what the search with no beam finds in the windows up to some one, and
+/// what a search under that beam finds in those from it on -- each match once. The window is
+/// the second for a budget of no states, later for a larger budget, and none for one that is
+/// not spent; and the text is searched in two parts at most.
+#[test]
+fn an_automatic_beam_spent_leaves_the_windows_left_to_the_beam() {
+    use crate::search::{BOUND_FILLS, SEARCH_PARTS};
+    const WIDTH: usize = 2;
+    let fuzzy = || FuzzyAhoCorasickBuilder::new().fuzzy(FuzzyLimits::new().edits(3));
+    let (text, threshold) = (AUTO_BEAM_TEXT, AUTO_BEAM_THRESHOLD);
+    let plain = found_sorted(&fuzzy().build(AUTO_BEAM_PATTERNS), text, threshold);
+    let beamed = found_sorted(
+        &fuzzy().beam_width(WIDTH).build(AUTO_BEAM_PATTERNS),
+        text,
+        threshold,
+    );
+    let in_window = |found: &[(usize, usize, usize, u8, u32)], window: usize| {
+        found.iter().filter(|m| m.0 == window).count()
+    };
+    // The beam loses matches of the first window, of the second and of later ones, and keeps
+    // some of the second: so where the beam came is told by what is found.
+    assert!(in_window(&beamed, 0) < in_window(&plain, 0));
+    assert!(in_window(&beamed, 1) < in_window(&plain, 1) && in_window(&beamed, 1) > 0);
+    assert!((2..text.len()).any(|w| in_window(&beamed, w) < in_window(&plain, w)));
+
+    // The windows the beam may have come at, for what a search found: `k` where it is the
+    // search with no beam before window `k` and the search under the beam from it on.
+    let came_at = |found: &[(usize, usize, usize, u8, u32)]| -> Vec<usize> {
+        (0..=text.len())
+            .filter(|&k| {
+                let mut both: Vec<_> = plain
+                    .iter()
+                    .filter(|m| m.0 < k)
+                    .chain(beamed.iter().filter(|m| m.0 >= k))
+                    .copied()
+                    .collect();
+                both.sort_unstable();
+                both == found
+            })
+            .collect()
+    };
+    let mut before = 0;
+    let mut within = false;
+    for budget in [0, 100, 300, 1000, 5000, usize::MAX] {
+        let engine = fuzzy().auto_beam(budget, WIDTH).build(AUTO_BEAM_PATTERNS);
+        BOUND_FILLS.with(|fills| fills.set(0));
+        SEARCH_PARTS.with(|parts| parts.set(0));
+        let found = found_sorted(&engine, text, threshold);
+        let fills = BOUND_FILLS.with(std::cell::Cell::get);
+        let parts = SEARCH_PARTS.with(std::cell::Cell::get);
+        let at = came_at(&found);
+        assert!(
+            !at.is_empty(),
+            "budget {budget}: neither search's matches, window by window"
+        );
+        assert!(
+            at[0] >= before,
+            "budget {budget}: the beam came at {at:?}, sooner than for a smaller budget"
+        );
+        before = at[0];
+        within |= at[0] > 1 && at[at.len() - 1] < text.len() - 1;
+        // One table, the search's with no beam: the part under the beam fills none.
+        assert_eq!(fills, 1, "budget {budget}: tables filled");
+        match budget {
+            0 => {
+                assert_eq!(at, [1], "the first window alone is before the beam");
+                assert_eq!(parts, 2, "budget {budget}: parts");
+            }
+            usize::MAX => {
+                assert!(at.contains(&text.len()), "a beam that never came: {at:?}");
+                assert_eq!(parts, 1, "budget {budget}: parts");
+            }
+            _ => assert!(parts <= 2, "budget {budget}: {parts} parts"),
+        }
+    }
     assert!(
-        seen_before(|builder| builder.auto_beam(1_000_000, 1000)) > 0,
-        "not looked up under a beam that may come"
+        within,
+        "no budget had the beam come in the middle of the text"
     );
 }

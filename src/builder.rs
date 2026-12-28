@@ -281,13 +281,16 @@ impl FuzzyAhoCorasickBuilder {
     }
 
     /// Set beam width for search. Limits the number of active states to the
-    /// top-K candidates with lowest penalties. This trades some accuracy for
-    /// significant speed improvements when using high edit limits.
+    /// top-K candidates with lowest penalties. This bounds the time and memory of a search
+    /// whose state space explodes -- high edit limits with a low threshold -- at the cost of
+    /// some accuracy, and of the exact search's own pruning: under a beam the completion bound
+    /// is not used, so a search that needed no cap takes longer with one. Where the cap is for
+    /// the rare input, use [`auto_beam`](Self::auto_beam).
     ///
     /// Recommended values:
     /// - `None` (default): unlimited, explores all states (most accurate)
     /// - `Some(100-500)`: good balance for most use cases
-    /// - `Some(50-100)`: faster but may miss some fuzzy matches
+    /// - `Some(50-100)`: a tighter bound, but may miss some fuzzy matches
     ///
     /// With a beam, which states survive depends on every pattern of the automaton, so a
     /// pattern's matches are no longer independent of its neighbours: results cannot be shared
@@ -299,15 +302,20 @@ impl FuzzyAhoCorasickBuilder {
         self
     }
 
-    /// Enable an *automatic* beam that only engages on pathological inputs. The search runs the
-    /// exact unlimited exploration until the number of states it has expanded (across all start
-    /// positions) exceeds `budget`; from that point on it beams the frontier to `width` lowest-
-    /// penalty candidates for the rest of the search.
+    /// Enable an *automatic* beam that only engages on pathological inputs. The search is the
+    /// exact one -- the very search an automaton with no beam makes, with all of its pruning
+    /// and at its speed -- until the number of states it has expanded (across all start
+    /// positions) exceeds `budget`; the start positions left are then searched with the
+    /// frontier cut to the `width` lowest-penalty candidates.
     ///
     /// This bounds the worst case (very high edit limits combined with a low similarity threshold,
     /// where the state space explodes but yields few if any extra matches) while leaving ordinary
     /// searches — which never approach `budget` — exact and unaffected. An explicit
     /// [`beam_width`](Self::beam_width) always takes precedence over this.
+    ///
+    /// The budget is of the states the exact search expands, after its pruning. Up to 0.8.6
+    /// it was of the states of a search made without the completion bound, several times as
+    /// many: a budget is now spent later than it was, or not at all.
     #[must_use]
     pub fn auto_beam(mut self, budget: usize, width: usize) -> Self {
         self.auto_beam = Some((budget, width));

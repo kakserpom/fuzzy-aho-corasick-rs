@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Searches find the same matches, but for one under `auto_beam` that spends its budget: it may
+find more.
+
+### Changed
+
+- **An automatic beam costs nothing until it is spent.** With `auto_beam` set a search was made
+  as under a beam from its first state -- no completion bound, a state held to its ceiling only
+  when it was expanded, no state walked in place -- for a beam that as a rule never came. It
+  is now the search an automaton with no beam makes, state for state, until `budget` of its
+  states are expanded; the windows left are then searched under the beam as they were, in a
+  second pass over the rest of the text. The crate's benchmark of six patterns under four
+  edits, which never spends a budget of 200,000 states, takes 53 us and not 230 on an Apple M5,
+  140 and not 600 on Zen 4. Searches with no beam and under a set one take what they took:
+  at most 0.4% more instructions on either machine, and as a rule a little fewer.
+
+  The budget is of the states the search expands, and that search expands several times fewer
+  than the one it took the place of. A budget is spent later than it was, or not at all: a
+  search that was cut short is cut later and may find more, and takes up to as long as its
+  budget allows.
+
+### Documentation
+
+- The book and the README, which since 0.8.6 said what an automatic beam cost a search that
+  never spent it, say that it costs nothing.
+
 ## [0.8.6] - 2026-12-27
 
 Searches find the same matches. An unranked search of an automaton whose patterns all carry the

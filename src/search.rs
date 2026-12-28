@@ -238,6 +238,9 @@ thread_local! {
     /// How many states this thread's searches have dropped as seen before.
     pub(crate) static STATES_SEEN_BEFORE: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// How many parts of texts this thread's searches have gone over (see `Part`): one a
+    /// search, and one more for a search whose automatic beam came.
+    pub(crate) static SEARCH_PARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many queued states this thread's searches have dropped by a table filled in the
     /// middle of a window.
     pub(crate) static BOUND_SIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -398,10 +401,29 @@ thread_local! {
 /// them met again is expanded again, once, and what it queues is then found there.
 ///
 /// Not under a beam, where every state is looked up as it was: a beam chooses among the
-/// states queued, and an automatic one counts them, so what a state expanded again would
-/// queue again would be theirs to choose from and to count, and the matches of such a search
-/// are to be what they were.
+/// states queued, so what a state expanded again would queue again would be its to choose
+/// from, and the matches of such a search are to be what they were.
 const DEDUP_FROM_QUEUED: usize = 16;
+
+/// The part of a text one call of `search_unsorted_impl` searches, and how: from which window,
+/// under which beam, and for how many states expanded at most.
+///
+/// A search is one part -- the whole text, under the beam the automaton is given or under
+/// none -- but for an automatic beam (`auto_beam`). That one caps a search by what it has
+/// spent: until `budget` states it is the exact search, the very one an automaton with no beam
+/// makes, with the completion bound's table and everything else a beam goes without; the
+/// windows left when the budget is spent are another part, under the beam. The windows of a
+/// text are searched each for itself, and a match starts where its window does, so what the
+/// two parts find is what the search finds, with nothing found twice.
+struct Part {
+    /// The first window searched; on return, the first one not searched (the text's length,
+    /// unless the budget was spent before).
+    from: usize,
+    /// The width the frontier of a window is cut to.
+    beam: Option<usize>,
+    /// The states the windows may expand between them before the part ends.
+    budget: Option<usize>,
+}
 
 /// How a search is to have the completion bound's table, where it can: what
 /// `search_unsorted_impl` reads of that, worked out before it is entered
@@ -1915,53 +1937,88 @@ impl FuzzyAhoCorasick {
         kept: (&mut Vec<State>, &mut Option<DedupTable>),
     ) -> FuzzyMatches<'a> {
         let (queue, visited) = kept;
-        macro_rules! search {
-            ($mappings:literal, $skip:literal, $edits:literal, $bound:literal, $plan:expr) => {
-                self.search_unsorted_impl::<$mappings, $skip, $edits, $bound, G>(
-                    haystack,
+        // The whole text under the beam that is set, or under none; and with an automatic beam,
+        // under none for as long as its budget lasts (see `Part`).
+        let mut part = Part {
+            from: 0,
+            beam: self.beam_width,
+            budget: match (self.beam_width, self.auto_beam) {
+                (None, Some((budget, _))) => Some(budget),
+                _ => None,
+            },
+        };
+        let mut found: Option<FuzzyMatches<'a>> = None;
+        // (A loop, and not the search written out once for each part: it is inlined where it
+        // is called, and is twenty calls.)
+        loop {
+            macro_rules! search {
+                ($mappings:literal, $skip:literal, $edits:literal, $bound:literal, $plan:expr) => {
+                    self.search_unsorted_impl::<$mappings, $skip, $edits, $bound, G>(
+                        haystack,
+                        similarity_threshold,
+                        graphemes,
+                        text_chars,
+                        profile,
+                        $plan,
+                        &mut part,
+                        (&mut *queue, &mut *visited),
+                    )
+                };
+            }
+            let edits = profile.max_edits_fast;
+            let of_part = if !self.mappings.is_empty() {
+                match edits {
+                    1 => search!(true, true, 1, false, None),
+                    2 => search!(true, false, 2, false, None),
+                    3 => search!(true, false, 3, false, None),
+                    4 => search!(true, false, 4, false, None),
+                    5 => search!(true, false, 5, false, None),
+                    6 => search!(true, false, 6, false, None),
+                    _ => search!(true, false, 255, false, None),
+                }
+            } else if edits == 1 {
+                search!(false, true, 1, false, None)
+            } else {
+                let plan = self.bound_plan(
+                    text_chars.len(),
                     similarity_threshold,
-                    graphemes,
-                    text_chars,
                     profile,
-                    $plan,
-                    (&mut *queue, &mut *visited),
-                )
+                    !(2..=6).contains(&edits),
+                    part.beam,
+                );
+                match (edits, plan.is_some()) {
+                    (2, false) => search!(false, false, 2, false, None),
+                    (2, true) => search!(false, false, 2, true, plan),
+                    (3, false) => search!(false, false, 3, false, None),
+                    (3, true) => search!(false, false, 3, true, plan),
+                    (4, false) => search!(false, false, 4, false, None),
+                    (4, true) => search!(false, false, 4, true, plan),
+                    (5, false) => search!(false, false, 5, false, None),
+                    (5, true) => search!(false, false, 5, true, plan),
+                    (6, false) => search!(false, false, 6, false, None),
+                    (6, true) => search!(false, false, 6, true, plan),
+                    (_, false) => search!(false, false, 255, false, None),
+                    (_, true) => search!(false, false, 255, true, plan),
+                }
             };
-        }
-        let edits = profile.max_edits_fast;
-        if !self.mappings.is_empty() {
-            return match edits {
-                1 => search!(true, true, 1, false, None),
-                2 => search!(true, false, 2, false, None),
-                3 => search!(true, false, 3, false, None),
-                4 => search!(true, false, 4, false, None),
-                5 => search!(true, false, 5, false, None),
-                6 => search!(true, false, 6, false, None),
-                _ => search!(true, false, 255, false, None),
+            let all = match found.take() {
+                None => of_part,
+                // What the windows under the beam found, after what those before them did: a
+                // match starts where its window does, so none is in both.
+                Some(mut all) => {
+                    all.inner.extend(of_part.inner);
+                    all
+                }
             };
-        }
-        if edits == 1 {
-            return search!(false, true, 1, false, None);
-        }
-        let plan = self.bound_plan(
-            text_chars.len(),
-            similarity_threshold,
-            profile,
-            !(2..=6).contains(&edits),
-        );
-        match (edits, plan.is_some()) {
-            (2, false) => search!(false, false, 2, false, None),
-            (2, true) => search!(false, false, 2, true, plan),
-            (3, false) => search!(false, false, 3, false, None),
-            (3, true) => search!(false, false, 3, true, plan),
-            (4, false) => search!(false, false, 4, false, None),
-            (4, true) => search!(false, false, 4, true, plan),
-            (5, false) => search!(false, false, 5, false, None),
-            (5, true) => search!(false, false, 5, true, plan),
-            (6, false) => search!(false, false, 6, false, None),
-            (6, true) => search!(false, false, 6, true, plan),
-            (_, false) => search!(false, false, 255, false, None),
-            (_, true) => search!(false, false, 255, true, plan),
+            match self.auto_beam {
+                // The budget is spent with windows left: those are searched under the beam.
+                Some((_, width)) if part.budget.is_some() && part.from < text_chars.len() => {
+                    part.beam = Some(width);
+                    part.budget = None;
+                    found = Some(all);
+                }
+                _ => return all,
+            }
         }
     }
 
@@ -1973,7 +2030,8 @@ impl FuzzyAhoCorasick {
     ///
     /// The table costs a pass over the whole automaton per position of the text, so it is for
     /// the searches it pays for: those whose longest pattern tolerates two missing letters.
-    /// Not with a beam, as the ceiling is not.
+    /// Not under a beam (`beam`: that of the part of the text searched, see [`Part`]), as the
+    /// ceiling is not.
     ///
     /// When the automaton is small beside the text it is filled up front. Otherwise whether it
     /// pays depends on how many states the search expands, which only the search tells. So the
@@ -1987,11 +2045,12 @@ impl FuzzyAhoCorasick {
         similarity_threshold: f32,
         profile: &LimitProfile,
         limits_path: bool,
+        beam: Option<usize>,
     ) -> Option<BoundPlan> {
         let root = &self.nodes[0];
         let pen = &self.penalties;
         let max_penalties = root.prune_len - root.prune_len_over_weight * similarity_threshold;
-        let prune_at_push = self.beam_width.is_none() && self.auto_beam.is_none();
+        let prune_at_push = beam.is_none();
         if !(prune_at_push && max_penalties >= 2.0 * pen.deletion.min(pen.substitution)) {
             return None;
         }
@@ -2240,9 +2299,16 @@ impl FuzzyAhoCorasick {
             .collect()
     }
 
-    // (One argument over what is asked for: the thread's queue and table, which come with the
-    // search and are no part of anything it is given.)
+    // (Two arguments over what is asked for: the part of the text to search, and the thread's
+    // queue and table, which come with the search and are no part of anything it is given.)
+    //
+    // Never inlined: each of the forty forms of it is a function of its own, with its own
+    // registers. Left to the compiler, which form is inlined where it is called from goes by
+    // the shape of the caller, and with the call in a loop (`search_unsorted`) it inlined
+    // twenty-eight of them into one function: the search of one edit took 5% more
+    // instructions for it, the others up to 1.4%.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn search_unsorted_impl<
         'a,
         const MAPPINGS: bool,
@@ -2258,8 +2324,15 @@ impl FuzzyAhoCorasick {
         text_chars: &[char],
         profile: &'a LimitProfile,
         plan: Option<BoundPlan>,
+        part: &mut Part,
         (queue_kept, visited_kept): (&mut Vec<State>, &mut Option<DedupTable>),
     ) -> FuzzyMatches<'a> {
+        // The windows to search and the beam they are searched under: see `Part`. (The budget
+        // of states, read once a window, stays where it is: the loop below is short of
+        // registers as it is.)
+        let (first_window, beam) = (part.from, part.beam);
+        #[cfg(test)]
+        SEARCH_PARTS.with(|parts| parts.set(parts.get() + 1));
         if text_chars.is_empty() {
             return FuzzyMatches {
                 haystack,
@@ -2293,8 +2366,7 @@ impl FuzzyAhoCorasick {
         // window empties it as it starts.)
         let mut queue: Vec<State> = std::mem::take(queue_kept);
         queue.reserve(
-            self.beam_width
-                .unwrap_or(128)
+            beam.unwrap_or(128)
                 .min(16usize.saturating_add(text_len as usize)),
         );
 
@@ -2419,10 +2491,6 @@ impl FuzzyAhoCorasick {
                 None
             };
 
-        // Effective beam width. Starts at the explicit `beam_width` (if any); otherwise it stays
-        // `None` (exact) until the automatic-beam budget is exhausted, at which point it drops to the
-        // configured width to bound a runaway exploration. `states_expanded` is counted across all
-        // start windows so the budget caps total work, not per-window work.
         // The report path, factored out so that the BFS and the exact-chain walk can share it.
         // Reporting is shared between the BFS and the exact-chain walk, so it lives in a
         // `ReportCtx` rather than inline; see its doc comment for why `best` stays a local here.
@@ -2456,13 +2524,10 @@ impl FuzzyAhoCorasick {
         //   multi-grapheme mapping lands the state somewhere a plain exact chain would not model.
         // * No beam configured — the only order-sensitive part of this search. `select_nth` on the
         //   frontier keeps the lowest-penalty states and breaks ties by position, so re-ordering
-        //   the walk can change which of several equal-penalty candidates survives. Both beams are
-        //   opt-in and default to `None`; when either is set, this stays off and the traversal
-        //   order is exactly what it was.
-        let inline_saturated = MAX_EDITS_FAST == 1
-            && !MAPPINGS
-            && self.beam_width.is_none()
-            && self.auto_beam.is_none();
+        //   the walk can change which of several equal-penalty candidates survives. Under a beam
+        //   -- the one set, or the automatic one once its budget is spent -- this stays off and
+        //   the traversal order is exactly what it was.
+        let inline_saturated = MAX_EDITS_FAST == 1 && !MAPPINGS && beam.is_none();
 
         // Walk a saturated state to the end of its exact chain, reporting as it goes.
         //
@@ -2518,9 +2583,9 @@ impl FuzzyAhoCorasick {
         // child before it is queued: a child over its ceiling would only be queued, entered in
         // the dedup table and then dropped — and on an automaton of many patterns, whose root
         // ceiling (the push-time guards' bound) is far looser than most nodes', that is close to
-        // half of all states. Not with a beam, which selects among the queued states, so that
+        // half of all states. Not under a beam, which selects among the queued states, so that
         // what it keeps is unchanged.
-        let prune_at_push = self.beam_width.is_none() && self.auto_beam.is_none();
+        let prune_at_push = beam.is_none();
         // The ceiling of a state at node `n` with the text consumed up to `j`: the penalty above
         // which no pattern reachable from `n` can still be matched above the threshold.
         //
@@ -2603,12 +2668,18 @@ impl FuzzyAhoCorasick {
         let mut unbounded_windows = 0usize;
         let mut unbounded_states = 0usize;
 
-        let mut effective_beam = self.beam_width;
+        // The states the windows have expanded between them, for a part with a budget of
+        // them; and the first window the part leaves unsearched, which is none unless the
+        // budget is spent.
         let mut states_expanded = 0usize;
+        part.from = text_chars.len();
         trace!(
             "=== fuzzy_search on {haystack:?} (similarity_threshold {similarity_threshold:.2}) ===",
         );
-        for start in 0..text_chars.len() {
+        // (Written so, and not as a range from the part's first window: of the ways to say it
+        // this one is the fewest instructions for the searches of a whole text, on an M5 and
+        // on Zen 4 alike, which each way lays out in its own.)
+        for start in (0..text_chars.len()).skip(first_window) {
             // 2-gram window skip: cheaply reject windows that cannot produce a match.
             if let Some((first_bits, second_bits)) = window_skip {
                 // The bitmaps hold single-byte edges, so they speak for a text grapheme only if it
@@ -2778,7 +2849,7 @@ impl FuzzyAhoCorasick {
                         continue 'attempt;
                     }
                     // Beam pruning: if queue grows too large, keep only best candidates
-                    if let Some(bw) = effective_beam {
+                    if let Some(bw) = beam {
                         let remaining = queue.len() - q_idx;
                         if remaining > bw * 2 {
                             // Keep only the `bw` lowest-penalty states. We don't need them sorted
@@ -3407,16 +3478,16 @@ impl FuzzyAhoCorasick {
                 unbounded_windows += 1;
                 unbounded_states += queue.len();
             }
-            // Automatic beam: accumulate the states this window expanded and, once the running total
-            // crosses the budget, beam the frontier for all remaining windows. Checked per window
-            // (not per state) so the exact default path carries no hot-loop cost. `queue.len()` is
-            // the number of states expanded this window (the frontier is drained to the end).
-            if let Some((budget, width)) = self.auto_beam
-                && effective_beam.is_none()
-            {
+            // Automatic beam: accumulate the states this window expanded and, once the running
+            // total crosses the budget, leave the windows that remain to be searched under the
+            // beam (see `Part`). Checked per window (not per state) so the exact default path
+            // carries no hot-loop cost. `queue.len()` is the number of states expanded this
+            // window (the frontier is drained to the end).
+            if let Some(budget) = part.budget {
                 states_expanded += queue.len();
                 if states_expanded > budget {
-                    effective_beam = Some(width);
+                    part.from = start + 1;
+                    break;
                 }
             }
         }
