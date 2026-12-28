@@ -136,17 +136,77 @@ for record in &records {
 The automata must have the same settings — similarity data, penalties, case and diacritics folding,
 the symbol-similarity floor — which `SharedSearch::new` checks, failing with
 `SearchError::Unshareable` otherwise. `matches_for` returns `None` for an automaton that was not among
-those searched for. With `Order::Unsorted` the matches come by position (an unsorted search of one
-automaton promises no order). A caller that orders the matches itself
-takes them with `matches_for_unordered` — the same matches, pattern by pattern, without the work of
-bringing them into order of position for every automaton. Underneath is [`FuzzyMatches::from_matches`], which assembles a result
-from matches found elsewhere, should a search have to be shared some other way.
+those searched for. Underneath is [`FuzzyMatches::from_matches`], which assembles a result from
+matches found elsewhere, should a search have to be shared some other way.
 
 This holds for every setting except a **beam**: [`beam_width`](../performance/bounding.md) (and
 `auto_beam` once its budget is spent) keeps the best states of the whole frontier, whichever patterns
 they belong to, so with a beam a pattern's matches do depend on its neighbours and a search must not
 be shared: `SharedSearch::new` refuses an automaton with a beam, and one with multi-character
 mappings, which it cannot rebuild.
+
+### The order of what an automaton takes
+
+Under options that rank the matches — `.sorted()`, `.greedy()`, `.coverage_weighted()` —
+`matches_for` returns the automaton's own result, match for match. Left `Order::Unsorted`, an
+automaton's own search promises no order, and `matches_for` gives one: the matches come **by
+position** — by where they start, then where they end, then by pattern — so that the result does
+not hang on the order of the automaton's patterns.
+
+That order is work done for every automaton, and a caller that ranks the matches itself — by a
+score of its own, say — pays for it and throws it away. `matches_for_unordered` returns the same
+matches as the shared search keeps them: **pattern by pattern**, in the order of the automaton's
+patterns, each pattern's by position.
+
+```rust
+use fuzzy_aho_corasick::{
+    FuzzyAhoCorasickBuilder, FuzzyLimits, FuzzyMatches, SearchOptions, SharedSearch,
+};
+
+let build = |patterns: &[&str]| {
+    FuzzyAhoCorasickBuilder::new()
+        .fuzzy(FuzzyLimits::new().edits(1))
+        .build(patterns.iter().copied())
+};
+let records = [build(&["petrov", "ivan"]), build(&["ivanov", "ivan"])];
+
+let hay = "ivan ivanov and petrov";
+let opts = SearchOptions::new().threshold(0.9); // unsorted, overlaps kept
+let shared = SharedSearch::new(&records, hay, &opts).unwrap();
+let found = |matches: FuzzyMatches| -> Vec<(usize, String)> {
+    matches.iter().map(|m| (m.start, m.text.to_owned())).collect()
+};
+let at = |start: usize, text: &str| (start, text.to_owned());
+
+// The first record's patterns are "petrov", then "ivan".
+assert_eq!(
+    found(shared.matches_for(&records[0]).unwrap()),
+    [at(0, "ivan"), at(5, "ivan"), at(16, "petrov")]
+);
+assert_eq!(
+    found(shared.matches_for_unordered(&records[0]).unwrap()),
+    [at(16, "petrov"), at(0, "ivan"), at(5, "ivan")]
+);
+```
+
+Under an order the two calls return the same list, and there is nothing to choose. They differ in
+more than order in one case, options that resolve overlaps and set no order (`.non_overlapping()`
+alone): of two overlapping matches the one that comes first is kept, which is the earlier in the text
+for `matches_for` and the earlier pattern's for `matches_for_unordered` — one more reason to
+[choose an order whenever you resolve overlaps](#overlap-searchoptionsoverlap-an-overlap).
+
+What it saves is what the order weighs in the taking, and the taking in the search. In the searches
+one application makes, recorded and replayed — 1,500 of them, each of some fifty automata of a
+dozen patterns over a haystack of three words or so, with some forty matches to an automaton —
+taking the matches is about an eighth of the time, and about a third of that is the order:
+
+| The 1,500 searches | `SharedSearch::new` | every `matches_for` | every `matches_for_unordered` |
+| --- | ---: | ---: | ---: |
+| Apple M5 | 284 ms | 42 ms | 27 ms |
+| AMD Zen 4 (EPYC 9554) | 543 ms | 68 ms | 48 ms |
+
+The whole takes 4.7% less on the M5 and 3.3% less on Zen 4. Where an automaton has a few matches to
+take there is next to nothing to order, and the two calls take the same.
 
 ## Working with the results
 

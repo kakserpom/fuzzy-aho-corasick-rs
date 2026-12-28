@@ -16,7 +16,10 @@ find more.
   the order of the automaton's patterns. A caller that ranks the matches itself has no use for
   that order and pays for it at every automaton: `matches_for_unordered` returns the same
   matches as they are gathered -- pattern by pattern, each pattern's by position. Under options
-  that rank the matches the two calls return the same list.
+  that rank the matches the two calls return the same list. In the searches an application
+  makes through `SharedSearch`, recorded and replayed, where taking the matches is about an eighth
+  of the time, a search with every automaton's matches taken takes 4.7% less on an Apple M5 and
+  3.3% less on Zen 4.
 
 ### Changed
 
@@ -24,7 +27,8 @@ find more.
   search finds was sorted by pattern and position; the matches of each pattern are now counted
   and put where that pattern's go, and one pattern's few are brought into order of position
   when they are not in it. The searches an application makes through `SharedSearch`, recorded
-  and replayed, take 1.7% less in `new` on an Apple M5; what an automaton takes is the same.
+  and replayed, take 1.7% less in `new` on an Apple M5 and 1.3% less on Zen 4; what an
+  automaton takes is the same.
 
 - **An automatic beam costs nothing until it is spent.** With `auto_beam` set a search was made
   as under a beam from its first state -- no completion bound, a state held to its ceiling only
@@ -45,6 +49,10 @@ find more.
 
 - The book and the README, which since 0.8.6 said what an automatic beam cost a search that
   never spent it, say that it costs nothing.
+- The book says what order the matches an automaton takes from a shared search come in, with
+  `matches_for` and with `matches_for_unordered`, where the two differ in more than order, and
+  what the second saves on both machines; the tips point to `SharedSearch`, and the page on the
+  internals says how a shared search is made.
 
 ## [0.8.6] - 2026-12-27
 

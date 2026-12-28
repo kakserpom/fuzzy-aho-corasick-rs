@@ -119,6 +119,31 @@ path alone. Together these make a pattern's matches independent of its neighbour
 [sharing a search](../searching/search.md#sharing-one-search-between-automata) rests on. A beam is
 the exception. The test suite holds the engine to this over its configurations.
 
+## A shared search
+
+[`SharedSearch`](../searching/search.md#sharing-one-search-between-automata) turns the searches of
+many automata into one, and the work it adds to that one is kept small beside it:
+
+- **The patterns are told apart by a key** — text, weight, and the edit limits a pattern has under
+  the profile searched — and each distinct one is searched once. The keys are looked up in a table
+  of the search's own, with the texts end to end in one buffer; a key's hash does not depend on the
+  haystack, so an automaton works its patterns' out once and keeps them with the profile.
+- **A pattern the haystack has not the letters for is not searched.** A match lies in a stretch of
+  the haystack no longer than the pattern and the insertions it may make, and every letter the
+  pattern has more of than the stretch costs an edit. A pattern that every stretch costs more than
+  the threshold and its limits allow matches nowhere, and is left out before the search. (ASCII
+  haystacks and patterns; a haystack is usually like few of the patterns, so this is many of them.)
+- **One automaton is built over the rest** and searched once, with nothing ranked or resolved.
+- **Its matches are put by pattern** without being sorted: they are counted for each pattern, each is
+  put where its pattern's go, and one pattern's are brought into order of position only where they
+  are not in it already. Every pattern's matches are then a stretch of one array, in order.
+- **An automaton takes the stretches of its own patterns**, one after another, and the order and the
+  overlap resolution of the options are applied to them. Before that, where the options set no
+  order, `matches_for` brings them into order of position — unless they are all one pattern's, and
+  so in it — by sorting a word a match (where it starts, where it ends, its place among those
+  taken) and not the matches themselves, in a haystack of under 64 KiB. `matches_for_unordered`
+  leaves them as taken.
+
 ## Scoring
 
 When the search reaches a terminal node within the [edit limits](../building/builder.md), it computes

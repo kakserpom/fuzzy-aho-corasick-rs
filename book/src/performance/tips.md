@@ -25,6 +25,12 @@ clean.
   over resolving overlaps yourself.
 - Use `SearchOptions::default()` (unordered, overlaps kept) as the fastest primitive when you want to
   build a custom ranking/selection pipeline.
+- When one haystack is searched by many automata that hold some of the same patterns — an automaton
+  a record, say — search it once for all of them with
+  [`SharedSearch`](../searching/search.md#sharing-one-search-between-automata) instead of once an
+  automaton. If you rank what each automaton takes yourself, take it with
+  [`matches_for_unordered`](../searching/search.md#the-order-of-what-an-automaton-takes): the same
+  matches without the order `matches_for` puts unsorted ones in, which no one then reads.
 
 ## Guard against pathological input
 
