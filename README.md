@@ -278,8 +278,12 @@ let engine = FuzzyAhoCorasickBuilder::new()
 
 `auto_beam` is a safety valve for pathological inputs. The search runs the **exact** unlimited exploration until it has
 expanded more than `budget` states (counted across all start positions); only then does it beam the frontier to `width`
-for the remainder. Ordinary searches never approach `budget`, so their **results** are those of the exact search; only
-genuine blow-ups get capped. Their speed is another matter: see [what a beam costs](#what-a-beam-costs).
+for the start positions that are left. Until then it is the very search an automaton with no beam makes, with all of
+its pruning and at its speed. Ordinary searches never approach `budget`, so they stay **exact and unaffected**; only
+genuine blow-ups get capped.
+
+The budget is of the states the exact search expands, after its pruning. (Up to 0.8.6 it was of the states of a search
+made without the completion bound, several times as many: a budget tuned then is spent later now, or not at all.)
 
 ```rust
 use fuzzy_aho_corasick::{FuzzyAhoCorasickBuilder, FuzzyLimits};
@@ -297,21 +301,21 @@ An explicit `beam_width` always takes precedence over `auto_beam`.
 
 A beam chooses among the states of the frontier, so the exact search's two strongest prunings stand aside for it: the
 completion bound is not used at all, and a state is held to its node's ceiling when it is expanded rather than before
-it is queued. That holds for `auto_beam` from the first state of a search, not only once its budget is spent, and it
-weighs most on searches of two edits or more.
+it is queued. That is so under `beam_width` from the first state of a search; under `auto_beam` only for the start
+positions left once its budget is spent. It weighs most on searches of two edits or more.
 
-For a search that would never have needed a cap this is a plain loss. In the crate's own benchmark — six patterns under
-four edits at a threshold of 0.5, in a haystack of 160 letters — neither `beam_width(500)` nor
-`auto_beam(200_000, 100)` ever cuts the frontier, so all three settings find the same matches, and the two with a beam
-take more than four times as long:
+For a search that would never have needed a cap, a `beam_width` is a plain loss. In the crate's own benchmark — six
+patterns under four edits at a threshold of 0.5, in a haystack of 160 letters — neither `beam_width(500)` nor
+`auto_beam(200_000, 100)` ever cuts the frontier, so all three settings find the same matches. Under `beam_width` they
+take more than four times as long; under `auto_beam`, whose budget is not spent, as long as with no beam:
 
 | One search | no beam | `beam_width(500)` | `auto_beam(200_000, 100)` |
 | --- | ---: | ---: | ---: |
-| Apple M5 | 53 µs | 230 µs | 230 µs |
-| AMD Zen 4 (EPYC 9554) | 140 µs | 610 µs | 600 µs |
+| Apple M5 | 53 µs | 230 µs | 53 µs |
+| AMD Zen 4 (EPYC 9554) | 140 µs | 600 µs | 140 µs |
 
-So a beam is a bound on the worst case, not a way to make ordinary searches faster: add one for untrusted or highly
-variable input, and measure with your own patterns and text first.
+So a beam is a bound on the worst case, not a way to make ordinary searches faster: for untrusted or highly variable
+input use `auto_beam`, and measure with your own patterns and text before setting a `beam_width`.
 
 ## Streaming
 
@@ -582,8 +586,8 @@ The engine is built once and is cheap to query repeatedly. Some tips:
   states.
 * **Shape ambiguity with `FuzzyPenalties`** — make substitutions or insertions cheaper/pricier to fit your domain.
 * **Set `.non_overlapping()` / `.non_overlapping_unique()` on `SearchOptions`** to let the engine resolve overlaps for you.
-* **Guard against pathological inputs** with `beam_width` or `auto_beam` when edit limits are high and thresholds low
-  — and only then: a beam [costs ordinary searches](#what-a-beam-costs) the completion bound.
+* **Guard against pathological inputs** with `auto_beam` when edit limits are high and thresholds low: it costs an
+  ordinary search nothing. An explicit `beam_width` [costs every search](#what-a-beam-costs) the completion bound.
 
 Grapheme positions are represented as `u32` internally, so a single haystack is expected to be well under 4 GiB.
 
@@ -595,8 +599,8 @@ Grapheme positions are represented as `u32` internally, so a single haystack is 
 * **Overlapping matches unwanted** — set `.non_overlapping()` / `.non_overlapping_unique()` on `SearchOptions` rather than
   leaving the default `Overlap::Keep`.
 * **A search is unexpectedly slow** — you are likely combining a high edit budget with a low threshold. Raise the
-  threshold or tighten the limits first; `auto_beam` (keeps the results of common cases exact) or an explicit
-  `beam_width` bound the worst case, [at a cost](#what-a-beam-costs) to every other search.
+  threshold or tighten the limits first; `auto_beam` bounds the worst case and leaves every other search as it is,
+  an explicit `beam_width` bounds it [at a cost](#what-a-beam-costs) to every search.
 
 ## Testing
 

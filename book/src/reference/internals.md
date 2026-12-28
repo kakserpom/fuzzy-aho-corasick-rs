@@ -105,7 +105,10 @@ Several mechanisms keep the exponential-looking exploration in check:
   stretches of two arrays the whole automaton shares; so large automata (tens of millions of nodes)
   stay in the hundreds of MB rather than gigabytes.
 - **[Beam / auto-beam](../performance/bounding.md).** Optional caps bound the frontier for
-  pathological inputs.
+  pathological inputs. An automatic beam is no beam until its budget of states is spent: up to
+  there the search is the exact one, with everything above, and the start positions left are
+  then searched under the beam — a second pass over the rest of the haystack, which adds its
+  matches to those of the first, as a match starts where its window does.
 
 ## Independent patterns
 

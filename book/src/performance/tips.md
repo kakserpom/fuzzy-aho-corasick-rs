@@ -29,10 +29,10 @@ clean.
 ## Guard against pathological input
 
 Combining a high edit budget with a low threshold is the classic slow case. Add
-[`auto_beam`](bounding.md) (keeps the results of common cases exact) or an explicit `beam_width` when
-limits are high and thresholds low, especially for untrusted input. Either one
-[costs ordinary searches](bounding.md#what-a-beam-costs) the completion bound, so do not add a beam
-to a workload that has no pathological case to guard against.
+[`auto_beam`](bounding.md) when limits are high and thresholds low, especially for untrusted input:
+it costs an ordinary search nothing, which is the exact search until the budget is spent. An explicit
+`beam_width` bounds every search, and [costs every search](bounding.md#what-a-beam-costs) the
+completion bound: set one only where the pathological case is the usual one.
 
 ## Reach for the specialized paths when they fit
 
