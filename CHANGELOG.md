@@ -6,8 +6,19 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-28
+
 Searches find the same matches, but for one under `auto_beam` that spends its budget: it may
 find more.
+
+Against 0.8.6, on an Apple M5 and on a Zen 4 server. A search under `auto_beam` that does not
+spend its budget takes what a search with no beam does: in the crate's benchmark of six patterns
+under four edits it is 4.2x faster on the M5 and 4.3-4.7x on Zen 4. The searches an application
+makes through `SharedSearch`, recorded and replayed, are 1.02x faster on both, and 1.07x with
+the matches taken by `matches_for_unordered`. The rest of the name-screening workload of 0.8.4
+to 0.8.6 is as it was, 0.98-1.04x on either machine -- by instructions from 3.1% fewer to 0.4%
+more on the M5, from 1.3% fewer to 0.1% more on Zen 4 -- and what each of its searches finds is
+the same, match for match.
 
 ### Added
 
